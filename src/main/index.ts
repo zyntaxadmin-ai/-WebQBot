@@ -1,0 +1,636 @@
+import { app, BrowserWindow, ipcMain, safeStorage, session, WebContentsView } from 'electron'
+import { join } from 'node:path'
+import { randomUUID } from 'node:crypto'
+import { availableParallelism, totalmem } from 'node:os'
+import { z } from 'zod'
+import { ProxyBridge } from './proxy-gateway'
+import type { AnalyticsDay, AnalyticsSnapshot, LogEntry, ProxyConfig, ProxyProfile, RunConfig, RunEvent, WorkerSnapshot } from '../shared/types'
+
+let win: BrowserWindow | null = null
+let bridge: ProxyBridge | null = null
+let pendingUpstream: any = null
+const browsers = new Map<number, WebContentsView>()
+let runToken = 0
+let paused = false
+let pauseWaiters: (() => void)[] = []
+let activeWorkerCount = 0
+let analyticsDays: Record<string, Omit<AnalyticsDay, 'date'>> = {}
+let analyticsLoad: Promise<void> | undefined
+let analyticsWriteQueue: Promise<void> = Promise.resolve()
+let analyticsFlushTimer: ReturnType<typeof setTimeout> | undefined
+const proxySchema = z.object({ enabled: z.boolean(), protocol: z.enum(['http', 'https', 'socks5']), host: z.string().max(253), port: z.number().int().min(1).max(65535), username: z.string().max(256), password: z.string().max(512) })
+const proxyProfileSchema = z.object({ id: z.string().max(128), name: z.string().max(256), proxy: proxySchema })
+const configSchema = z.object({ url: z.string().url().max(2048), urls: z.array(z.string().url().max(2048)), targetText: z.string().max(500), selector: z.string().max(500), waitSeconds: z.number().min(0).max(3600), cycles: z.number().int().min(1).max(Number.MAX_SAFE_INTEGER), retries: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER), workers: z.number().int().min(1).max(Number.MAX_SAFE_INTEGER), expectedText: z.string().max(1000), expectedUrl: z.string().max(2048), scrollQa: z.boolean(), fullPageScroll: z.boolean(), proxyAssignment: z.enum(['per-worker', 'shared']), proxy: proxySchema, proxyProfiles: z.array(proxyProfileSchema), selectedProxyProfileId: z.string().max(128) })
+const boundsSchema = z.array(z.object({ worker: z.number().int().min(0), x: z.number(), y: z.number(), width: z.number(), height: z.number(), visible: z.boolean() }))
+const siteTrafficDaySchema = z.object({ pageViews: z.number().int().nonnegative().default(0), requests: z.number().int().nonnegative().default(0), responseBytes: z.number().int().nonnegative().default(0) })
+const analyticsDaySchema = z.object({ pageViews: z.number().int().nonnegative().default(0), checks: z.number().int().nonnegative().default(0), passed: z.number().int().nonnegative().default(0), failed: z.number().int().nonnegative().default(0), requests: z.number().int().nonnegative().default(0), responseBytes: z.number().int().nonnegative().default(0), sites: z.record(z.string(), siteTrafficDaySchema).default({}) })
+const analyticsStoreSchema = z.object({ days: z.record(z.string(), analyticsDaySchema) })
+
+const userAgents = [
+  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+  "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36",
+  "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+];
+
+function send(payload: RunEvent) { if (win && !win.isDestroyed()) win.webContents.send('run:event', payload) }
+function log(level: LogEntry['level'], message: string) { send({ kind: 'log', entry: { id: randomUUID(), time: new Date().toLocaleTimeString(), level, message } }) }
+function state(value: Extract<RunEvent, { kind: 'state' }>['state'], message: string) { send({ kind: 'state', state: value, message }) }
+function localDateKey(date: Date) { return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}` }
+async function ensureAnalyticsLoaded() {
+  if (!analyticsLoad) analyticsLoad = (async () => {
+    try {
+      const fs = await import('node:fs/promises')
+      const raw = JSON.parse(await fs.readFile(join(app.getPath('userData'), 'analytics.json'), 'utf8'))
+      analyticsDays = analyticsStoreSchema.parse(raw).days
+    } catch { analyticsDays = {} }
+  })()
+  await analyticsLoad
+}
+function analyticsSnapshot(): AnalyticsSnapshot {
+  const today = new Date()
+  const days: AnalyticsDay[] = Array.from({ length: 30 }, (_, index) => {
+    const date = new Date(today.getFullYear(), today.getMonth(), today.getDate() - (29 - index))
+    const key = localDateKey(date)
+    return { date: key, ...(analyticsDays[key] ?? emptyAnalyticsDay()) }
+  })
+  const all = Object.values(analyticsDays).reduce((total, day) => ({ pageViews: total.pageViews + day.pageViews, checks: total.checks + day.checks, passed: total.passed + day.passed, failed: total.failed + day.failed, requests: total.requests + day.requests, responseBytes: total.responseBytes + day.responseBytes }), { pageViews: 0, checks: 0, passed: 0, failed: 0, requests: 0, responseBytes: 0 })
+  const siteTotals = new Map<string, { pageViews: number; requests: number; responseBytes: number }>()
+  for (const day of Object.values(analyticsDays)) for (const [host, metrics] of Object.entries(day.sites)) {
+    const total = siteTotals.get(host) ?? { pageViews: 0, requests: 0, responseBytes: 0 }
+    total.pageViews += metrics.pageViews; total.requests += metrics.requests; total.responseBytes += metrics.responseBytes
+    siteTotals.set(host, total)
+  }
+  const sites = [...siteTotals].map(([host, metrics]) => ({ host, ...metrics })).sort((a, b) => b.pageViews - a.pageViews || b.requests - a.requests || a.host.localeCompare(b.host))
+  return { totalPageViews: all.pageViews, totalChecks: all.checks, passed: all.passed, failed: all.failed, activeWorkers: activeWorkerCount, totalRequests: all.requests, totalResponseBytes: all.responseBytes, sites, days }
+}
+function emptyAnalyticsDay(): Omit<AnalyticsDay, 'date'> { return { pageViews: 0, checks: 0, passed: 0, failed: 0, requests: 0, responseBytes: 0, sites: {} } }
+function persistAnalytics() {
+  const payload = JSON.stringify({ days: analyticsDays })
+  const snapshot = analyticsSnapshot()
+  send({ kind: 'analytics', snapshot })
+  analyticsWriteQueue = analyticsWriteQueue.then(async () => {
+    const fs = await import('node:fs/promises')
+    await fs.mkdir(app.getPath('userData'), { recursive: true })
+    await fs.writeFile(join(app.getPath('userData'), 'analytics.json'), payload, 'utf8')
+  }).catch(() => {})
+  return analyticsWriteQueue
+}
+async function recordPageView(pageUrl: string) {
+  await ensureAnalyticsLoaded()
+  const key = localDateKey(new Date())
+  const day = analyticsDays[key] ??= emptyAnalyticsDay()
+  day.pageViews++
+  const host = new URL(pageUrl).host
+  const site = day.sites[host] ??= { pageViews: 0, requests: 0, responseBytes: 0 }
+  site.pageViews++
+  await persistAnalytics()
+}
+async function recordNetworkRequest(requestUrl: string, responseBytes = 0, requestCount = 0) {
+  let parsed: URL
+  try { parsed = new URL(requestUrl) } catch { return }
+  if (!['http:', 'https:'].includes(parsed.protocol)) return
+  await ensureAnalyticsLoaded()
+  const day = analyticsDays[localDateKey(new Date())] ??= emptyAnalyticsDay()
+  const site = day.sites[parsed.host] ??= { pageViews: 0, requests: 0, responseBytes: 0 }
+  day.requests += requestCount; site.requests += requestCount
+  const safeBytes = Number.isSafeInteger(responseBytes) && responseBytes > 0 ? responseBytes : 0
+  day.responseBytes += safeBytes; site.responseBytes += safeBytes
+  if (analyticsFlushTimer) clearTimeout(analyticsFlushTimer)
+  analyticsFlushTimer = setTimeout(() => { analyticsFlushTimer = undefined; void persistAnalytics() }, 1200)
+}
+async function recordCheckResult(passed: boolean) {
+  await ensureAnalyticsLoaded()
+  const key = localDateKey(new Date())
+  const day = analyticsDays[key] ??= emptyAnalyticsDay()
+  day.checks++
+  if (passed) day.passed++
+  else day.failed++
+  await persistAnalytics()
+}
+async function publishAnalytics() { await ensureAnalyticsLoaded(); send({ kind: 'analytics', snapshot: analyticsSnapshot() }) }
+function safeUrl(value: string) { const url = new URL(value); if (!['http:', 'https:'].includes(url.protocol)) throw new Error('Only HTTP and HTTPS page URLs are supported.'); if (url.username || url.password) throw new Error('URLs containing embedded credentials are not supported.'); return url.href }
+function assertAppSender(sender: Electron.WebContents) { if (sender !== win?.webContents) throw new Error('Unauthorized application request.') }
+function encryptSecret(value: string) {
+  if (!value) return ''
+  if (!safeStorage.isEncryptionAvailable()) {
+    log('warning', 'System secure storage is unavailable; proxy password could not be encrypted.')
+    return ''
+  }
+  return safeStorage.encryptString(value).toString('base64')
+}
+function decryptSecret(value: string | undefined) { try { return value && safeStorage.isEncryptionAvailable() ? safeStorage.decryptString(Buffer.from(value, 'base64')) : '' } catch { return '' } }
+function destroyView(view: WebContentsView) {
+  if (win && !win.isDestroyed()) {
+    try { win.contentView.removeChildView(view) } catch {}
+  }
+  if (!view.webContents.isDestroyed()) {
+    const ses = view.webContents.session
+    try {
+      ses.webRequest.onBeforeRequest(null as any)
+      ses.webRequest.onCompleted(null as any)
+      ses.webRequest.onErrorOccurred(null as any)
+    } catch {}
+    try { void ses.clearCache() } catch {}
+    try { view.webContents.close() } catch {}
+  }
+}
+
+function describeWorkerError(error: unknown, proxyEnabled: boolean) {
+  const message = error instanceof Error ? error.message : 'Unexpected page error.'
+  if (/ERR_TUNNEL_CONNECTION_FAILED|-111/.test(message)) {
+    return proxyEnabled
+      ? 'The proxy server refused or closed the tunnel (ERR_TUNNEL_CONNECTION_FAILED / -111). Common causes: proxy bandwidth or credit limit reached, IP authorization missing, or port closed.'
+      : 'Tunnel connection failed (ERR_TUNNEL_CONNECTION_FAILED / -111).'
+  }
+  if (/ERR_PROXY_CONNECTION_FAILED|-130/.test(message)) {
+    return 'Could not establish connection to the proxy server (ERR_PROXY_CONNECTION_FAILED / -130). Check proxy IP address and port.'
+  }
+  if (/ERR_PROXY_AUTH_REQUESTED|-127/.test(message)) {
+    return 'The proxy endpoint requires authentication (ERR_PROXY_AUTH_REQUESTED / -127). Verify username and password in Proxy settings.'
+  }
+  if (/ERR_TOO_MANY_RETRIES|-375/.test(message)) {
+    return proxyEnabled
+      ? 'The page could not load through the selected proxy (ERR_TOO_MANY_RETRIES). Check the proxy endpoint and credentials in Proxy > Check endpoint; traffic was not switched to a direct connection.'
+      : 'Chromium could not load the page after repeated network retries (ERR_TOO_MANY_RETRIES). Check the website URL and this computer’s network connection.'
+  }
+  if (/ERR_NAME_NOT_RESOLVED|-105/.test(message)) {
+    return proxyEnabled
+      ? 'The host name could not be resolved through the proxy (ERR_NAME_NOT_RESOLVED / -105).'
+      : 'The page domain could not be resolved (ERR_NAME_NOT_RESOLVED / -105). Check the URL.'
+  }
+  if (/ERR_CONNECTION_REFUSED|-102/.test(message)) {
+    return 'Connection refused by target server or proxy (ERR_CONNECTION_REFUSED / -102).'
+  }
+  if (/ERR_TIMED_OUT|-101/.test(message)) {
+    return 'Connection timed out (ERR_TIMED_OUT / -101).'
+  }
+  return message
+}
+
+function assignWorkerProxies(config: RunConfig, workerCount: number): ProxyConfig[] {
+  if (!config.proxy.enabled || config.proxyAssignment === 'shared') return Array.from({ length: workerCount }, () => config.proxy)
+  let candidates: ProxyProfile[] = [...config.proxyProfiles]
+  if (config.selectedProxyProfileId !== 'manual') {
+    const selectedIndex = candidates.findIndex(profile => profile.id === config.selectedProxyProfileId)
+    if (selectedIndex >= 0) candidates = [...candidates.slice(selectedIndex), ...candidates.slice(0, selectedIndex)]
+  } else if (config.proxy.host.trim() && config.proxy.port) {
+    candidates = [{ id: 'manual', name: 'Manual settings', proxy: config.proxy }, ...candidates]
+  }
+  if (!candidates.length && config.proxy.host.trim() && config.proxy.port) candidates = [{ id: 'manual', name: 'Manual settings', proxy: config.proxy }]
+  const unique = new Map<string, ProxyConfig>()
+  for (const profile of candidates) {
+    const proxy = profile.proxy
+    if (!proxy.enabled || !proxy.host.trim() || !proxy.port) continue
+    const key = `${proxy.protocol.toLowerCase()}|${proxy.host.trim().toLowerCase()}|${proxy.port}|${proxy.username.trim()}`
+    if (!unique.has(key)) unique.set(key, proxy)
+  }
+  if (unique.size < workerCount) throw new Error(`Per-worker proxy mode needs ${workerCount} distinct proxy profiles, but only ${unique.size} are available. Import more profiles or choose shared mode.`)
+  return [...unique.values()].slice(0, workerCount)
+}
+
+async function createBrowser(config: RunConfig, worker: number, url: string, proxy: ProxyConfig = config.proxy, onRequestError?: (requestUrl: string, error: string, resourceType: string, fromCache: boolean) => void) {
+  if (!win) throw new Error('The application window is unavailable.')
+  const ses = session.fromPartition(`open-web-qa-${randomUUID()}`)
+  if (proxy.enabled) {
+    const host = proxy.host.trim()
+    if (!host || !proxy.port) throw new Error('Enter a proxy host and port, or turn proxy support off.')
+    const scheme = proxy.protocol === 'socks5' ? 'socks5' : proxy.protocol
+    await ses.setProxy({ proxyRules: `${scheme}://${host}:${proxy.port}`, proxyBypassRules: '<-loopback>' })
+  } else await ses.setProxy({ mode: 'direct' })
+  const trafficFilter = { urls: ['http://*/*', 'https://*/*'] }
+  ses.webRequest.onBeforeSendHeaders(trafficFilter, (details, callback) => {
+    details.requestHeaders['User-Agent'] = userAgents[Math.floor(Math.random() * userAgents.length)];
+    callback({ cancel: false, requestHeaders: details.requestHeaders });
+  });
+  ses.webRequest.onBeforeRequest(trafficFilter, (details, callback) => {
+    void recordNetworkRequest(details.url, 0, 1)
+    callback({})
+  })
+  ses.webRequest.onCompleted(trafficFilter, details => {
+    const contentLength = Object.entries(details.responseHeaders ?? {}).find(([name]) => name.toLowerCase() === 'content-length')?.[1]?.[0]
+    const bytes = contentLength && /^\d+$/.test(contentLength) ? Number(contentLength) : 0
+    void recordNetworkRequest(details.url, bytes)
+  })
+  ses.webRequest.onErrorOccurred(trafficFilter, details => onRequestError?.(details.url, details.error, details.resourceType, details.fromCache))
+  const view = new WebContentsView({ webPreferences: { session: ses, contextIsolation: true, sandbox: true, nodeIntegration: false, javascript: true } })
+  browsers.set(worker, view)
+  if (proxy.enabled) {
+    let suppliedProxyCredentials = false
+    view.webContents.on('login', (event, _details, authInfo, callback) => {
+      if (!authInfo.isProxy) return
+      event.preventDefault()
+      if (!proxy.username || !proxy.password) {
+        log('error', `Worker ${worker + 1}: the selected proxy requested authentication, but saved credentials are missing. Re-import the proxy list or enter credentials in Proxy settings.`)
+        callback()
+        return
+      }
+      if (suppliedProxyCredentials) {
+        log('error', `Worker ${worker + 1}: the proxy challenged the same session again after credentials were supplied. Check the endpoint and credentials.`)
+        callback()
+        return
+      }
+      suppliedProxyCredentials = true
+      callback(proxy.username, proxy.password)
+    })
+  }
+  ses.setPermissionRequestHandler((_contents, _permission, callback) => callback(false))
+  ses.setPermissionCheckHandler(() => false)
+  view.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
+  view.webContents.on('will-navigate', (event, destination) => { try { safeUrl(destination) } catch { event.preventDefault() } })
+  view.webContents.on('will-redirect', (event, destination) => { try { safeUrl(destination) } catch { event.preventDefault() } })
+  view.webContents.on('render-process-gone', () => { log('error', `Worker ${worker + 1} page process stopped unexpectedly.`) })
+  win.contentView.addChildView(view)
+  view.setBounds({ x: 0, y: 0, width: 1, height: 1 })
+  view.setVisible(false)
+  try {
+    await view.webContents.loadURL(safeUrl(url))
+    if (win && !win.isDestroyed()) win.webContents.send('browser:bounds')
+    return view
+  }
+  catch (error) {
+    destroyView(view)
+    browsers.delete(worker)
+    throw error
+  }
+}
+
+function sleep(ms: number, token: number) { return new Promise<void>((resolve, reject) => { const timer = setTimeout(resolve, ms); const check = () => { if (token !== runToken) { clearTimeout(timer); reject(new Error('Run stopped.')); return } if (paused) { clearTimeout(timer); pauseWaiters.push(() => { if (token !== runToken) reject(new Error('Run stopped.')); else resolve() }); return } setTimeout(check, 100) }; setTimeout(check, 100) }) }
+async function waitWhilePaused(token: number) { while (paused && token === runToken) await new Promise<void>(resolve => pauseWaiters.push(resolve)); if (token !== runToken) throw new Error('Run stopped.') }
+async function pageEval<T>(view: WebContentsView, script: string): Promise<T> { if (view.webContents.isDestroyed()) throw new Error('No active browser session.'); return view.webContents.executeJavaScript(script) as Promise<T> }
+async function scrollPageToEndAndBack(view: WebContentsView, token: number) {
+  const metricsScript = `(() => { const body = document.body; const root = document.documentElement; const height = Math.max(root?.scrollHeight || 0, body?.scrollHeight || 0); return { y: window.scrollY, viewport: window.innerHeight, height } })()`
+  await waitWhilePaused(token)
+  await pageEval(view, `window.scrollTo({ left: 0, top: 0, behavior: 'instant' })`)
+  let downSteps = 0
+  let upSteps = 0
+  let stalledMoves = 0
+  let lastBottomHeight = -1
+  let stableBottomChecks = 0
+  let reachedBottom = true
+  let finalMetrics = await pageEval<{ y: number; viewport: number; height: number }>(view, metricsScript)
+  const stepSize = Math.max(160, Math.floor(finalMetrics.viewport * 0.75))
+
+  const MAX_DOWN_STEPS = 40
+  while (stableBottomChecks < 2 && downSteps < MAX_DOWN_STEPS) {
+    await waitWhilePaused(token)
+    const current = await pageEval<{ y: number; viewport: number; height: number }>(view, metricsScript)
+    const maxY = Math.max(0, current.height - current.viewport)
+    if (current.y + 1 < maxY) {
+      const nextY = Math.min(maxY, current.y + stepSize)
+      await pageEval(view, `window.scrollTo({ left: 0, top: ${nextY}, behavior: 'instant' })`)
+      downSteps++
+      stableBottomChecks = 0
+      lastBottomHeight = -1
+      await sleep(150, token)
+      const afterMove = await pageEval<{ y: number; viewport: number; height: number }>(view, metricsScript)
+      if (afterMove.y <= current.y + 1 && afterMove.height <= current.height) stalledMoves++
+      else stalledMoves = 0
+      if (stalledMoves >= 3) { reachedBottom = false; break }
+      continue
+    }
+    if (maxY <= 0) break
+    await sleep(300, token)
+    const afterWait = await pageEval<{ y: number; viewport: number; height: number }>(view, metricsScript)
+    const updatedMaxY = Math.max(0, afterWait.height - afterWait.viewport)
+    if (afterWait.y + 1 < updatedMaxY) {
+      stableBottomChecks = 0
+      lastBottomHeight = -1
+      continue
+    }
+    stableBottomChecks = afterWait.height === lastBottomHeight ? stableBottomChecks + 1 : 0
+    lastBottomHeight = afterWait.height
+    finalMetrics = afterWait
+  }
+  if (downSteps >= MAX_DOWN_STEPS) reachedBottom = false
+
+  finalMetrics = await pageEval<{ y: number; viewport: number; height: number }>(view, metricsScript)
+  stalledMoves = 0
+  while (finalMetrics.y > 0) {
+    await waitWhilePaused(token)
+    const previousY = finalMetrics.y
+    const nextY = Math.max(0, finalMetrics.y - stepSize)
+    await pageEval(view, `window.scrollTo({ left: 0, top: ${nextY}, behavior: 'instant' })`)
+    upSteps++
+    await sleep(150, token)
+    finalMetrics = await pageEval<{ y: number; viewport: number; height: number }>(view, metricsScript)
+    if (finalMetrics.y >= previousY - 1) stalledMoves++
+    else stalledMoves = 0
+    if (stalledMoves >= 3) break
+  }
+  await pageEval(view, `window.scrollTo({ left: 0, top: 0, behavior: 'instant' })`)
+  return { downSteps, upSteps, height: finalMetrics.height, viewport: finalMetrics.viewport, reachedBottom, returnedToTop: finalMetrics.y <= 1 }
+}
+function targetScript(selector: string, text: string) {
+  return `(() => { 
+    function findDeep(root) {
+      let nodes = [];
+      if (root.shadowRoot) nodes.push(...findDeep(root.shadowRoot));
+      if (root.tagName === 'IFRAME') { try { nodes.push(...findDeep(root.contentDocument)); } catch(e) {} }
+      nodes.push(root, ...Array.from(root.children || []).flatMap(findDeep));
+      return nodes;
+    }
+    const allNodes = findDeep(document);
+    const protectedPattern = /\\b(pay|payment|purchase|checkout|subscribe|register|submit|confirm order|place order|donate|transfer)\\b/i; 
+    const nodes = ${selector ? `Array.from(document.querySelectorAll(${JSON.stringify(selector)}))` : `allNodes.filter(el => ['BUTTON', 'A', 'INPUT'].includes(el.tagName) || el.getAttribute('role') === 'button')`}; 
+    const candidates = nodes.filter(el => { const s = getComputedStyle(el); const r = el.getBoundingClientRect(); return !el.disabled && s.visibility !== 'hidden' && s.display !== 'none' && r.width > 0 && r.height > 0 && (el.matches('[data-qa-safe="true"]') || el.matches('details > summary') || !protectedPattern.test([el.innerText, el.getAttribute('aria-label'), el.value].filter(Boolean).join(' '))) }); const found = candidates.find(el => !${JSON.stringify(text)} || (el.innerText || el.getAttribute('aria-label') || el.value || '').trim().toLowerCase().includes(${JSON.stringify(text)}.toLowerCase())); return found ? { found: true, label: (found.innerText || found.getAttribute('aria-label') || found.value || '').trim().slice(0, 200), safe: found.matches('[data-qa-safe="true"]') || found.matches('details > summary') } : { found: false, label: '' }; })()`
+}
+
+async function run(config: RunConfig) {
+  await ensureAnalyticsLoaded()
+  const token = ++runToken; paused = false
+  const urls = [config.url, ...config.urls].map(safeUrl)
+  const total = urls.length * config.cycles
+  if (!Number.isSafeInteger(total)) { state('error', 'The URL and cycle combination is too large to represent safely.'); return }
+  const hardwareWorkers = Math.max(1, Math.min(availableParallelism(), Math.floor(totalmem() / (512 * 1024 * 1024))))
+  const concurrency = Math.max(1, Math.min(config.workers, hardwareWorkers, total))
+  let workerProxies: ProxyConfig[]
+  try { workerProxies = assignWorkerProxies(config, concurrency) }
+  catch (error) {
+    const message = error instanceof Error ? error.message : 'Could not assign proxy profiles to workers.'
+    log('error', message); state('error', message); return
+  }
+  if (!config.proxy.enabled && config.proxyProfiles.length > 0) {
+    log('warning', 'Upstream proxy toggle is off; running direct connections despite saved proxy profiles.')
+  }
+  let nextTask = 0
+  let completed = 0
+  let passedCount = 0
+  const viewForWorker = new Map<number, WebContentsView>()
+  const liveWorkers = new Set(Array.from({ length: concurrency }, (_, workerId) => workerId))
+  const workerSnapshots: WorkerSnapshot[] = Array.from({ length: concurrency }, (_, id) => ({ id, status: 'queued', url: '', proxy: workerProxies[id].enabled ? `${workerProxies[id].protocol}://${workerProxies[id].host}:${workerProxies[id].port}` : 'Direct connection', completed: 0, failedRequests: 0, lastLoadMs: 0, lastError: '', lastResult: 'Waiting for first task' }))
+  const publishWorker = (workerId: number) => send({ kind: 'worker-update', worker: { ...workerSnapshots[workerId] } })
+  activeWorkerCount = liveWorkers.size
+  send({ kind: 'workers', count: concurrency })
+  workerSnapshots.forEach((_, workerId) => publishWorker(workerId))
+  await publishAnalytics()
+  log('info', `Queued ${total} page checks across ${urls.length} URL${urls.length === 1 ? '' : 's'}; using ${concurrency} resource-safe worker${concurrency === 1 ? '' : 's'}.`)
+  if (config.proxy.enabled) log('info', config.proxyAssignment === 'per-worker' ? `Assigned one distinct supplied proxy profile to each of ${concurrency} workers; each worker keeps its profile during this run.` : `Using the selected supplied proxy profile for all ${concurrency} workers.`)
+  const clickScript = `(() => { const s = ${JSON.stringify(config.selector)}; const t = ${JSON.stringify(config.targetText)}.toLowerCase(); const protectedPattern = /\\b(pay|payment|purchase|checkout|subscribe|register|submit|confirm order|place order|donate|transfer)\\b/i; const nodes = s ? Array.from(document.querySelectorAll(s)) : Array.from(document.querySelectorAll('button, a, input[type=button], input[type=submit], [role=button], details > summary')); const el = nodes.find(node => { const label = (node.innerText || node.getAttribute('aria-label') || node.value || '').trim(); const safe = node.matches('[data-qa-safe="true"]') || node.matches('details > summary'); return !node.disabled && (!t || label.toLowerCase().includes(t)) && (safe || !protectedPattern.test(label)); }); if (!el) return { clicked: false, reason: 'Target changed or became unsafe.' }; el.click(); return { clicked: true } })()`
+  try {
+    state('loading', 'Opening isolated browser sessions.')
+    const workers = Array.from({ length: concurrency }, async (_, workerId) => {
+      while (true) {
+        if (token !== runToken) throw new Error('Run stopped.')
+        const taskIndex = nextTask++
+        if (taskIndex >= total) {
+          liveWorkers.delete(workerId)
+          activeWorkerCount = liveWorkers.size
+          workerSnapshots[workerId].status = 'idle'
+          workerSnapshots[workerId].lastResult = workerSnapshots[workerId].completed ? 'Queue finished' : 'No tasks assigned'
+          publishWorker(workerId)
+          send({ kind: 'workers', count: activeWorkerCount })
+          void publishAnalytics()
+          return
+        }
+        const url = urls[Math.floor(taskIndex / config.cycles)]
+        const cycle = taskIndex % config.cycles + 1
+        workerSnapshots[workerId].status = 'loading'
+        workerSnapshots[workerId].url = new URL(url).host
+        workerSnapshots[workerId].lastError = ''
+        workerSnapshots[workerId].lastResult = `Loading cycle ${cycle}`
+        publishWorker(workerId)
+        send({ kind: 'progress', current: completed + 1, total, url })
+        let succeeded = false
+        let checkPassed = false
+        for (let attempt = 0; attempt <= config.retries; attempt++) {
+          await waitWhilePaused(token)
+          let actionAttempted = false
+          const loadStartedAt = Date.now()
+          try {
+            let view = viewForWorker.get(workerId)
+            if (!view || view.webContents.isDestroyed()) {
+              const onRequestError = (requestUrl: string, errorCode: string, resourceType: string, fromCache: boolean) => {
+                workerSnapshots[workerId].failedRequests++
+                let host = 'Web resource'
+                try { host = new URL(requestUrl).host } catch { /* Keep the generic resource label. */ }
+                workerSnapshots[workerId].lastError = `${resourceType} ${host}: ${errorCode}${fromCache ? ' (cache)' : ''}`
+                publishWorker(workerId)
+              }
+              view = await createBrowser(config, workerId, url, workerProxies[workerId], onRequestError)
+              viewForWorker.set(workerId, view)
+            } else await view.webContents.loadURL(url)
+            workerSnapshots[workerId].lastLoadMs = Date.now() - loadStartedAt
+            await recordPageView(url)
+            workerSnapshots[workerId].status = 'waiting'
+            workerSnapshots[workerId].lastResult = 'Page loaded; waiting before checks'
+            publishWorker(workerId)
+            log('success', `Worker ${workerId + 1} opened ${new URL(url).host} (cycle ${cycle}).`)
+            state('waiting', `Worker ${workerId + 1}: waiting ${config.waitSeconds}s before checks.`)
+            await sleep(config.waitSeconds * 1000, token)
+            await waitWhilePaused(token)
+            const ready = await pageEval<string>(view, `document.readyState`)
+            log('info', `Worker ${workerId + 1}: document state ${ready}.`)
+            if (config.scrollQa) {
+              const qa = await pageEval<{ width: number; height: number; scrollHeight: number }>(view, `(() => { const before = window.scrollY; window.scrollTo(0, Math.min(300, document.documentElement.scrollHeight)); const result = { width: innerWidth, height: innerHeight, scrollHeight: document.documentElement.scrollHeight }; window.scrollTo(0, before); return result })()`)
+              log('success', `Worker ${workerId + 1}: viewport ${qa.width} × ${qa.height}; document height ${qa.scrollHeight}px.`)
+            }
+            if (config.fullPageScroll) {
+              log('info', `Worker ${workerId + 1}: scrolling from the top to the page end and back.`)
+              const sweep = await scrollPageToEndAndBack(view, token)
+              log(sweep.reachedBottom && sweep.returnedToTop ? 'success' : 'warning', `Worker ${workerId + 1}: full-page scroll sweep ${sweep.reachedBottom ? 'reached the bottom' : 'stopped because the page did not scroll'} at ${sweep.height}px (${sweep.downSteps} down, ${sweep.upSteps} up); ${sweep.returnedToTop ? 'returned to the top' : 'could not return to the top'}.`)
+            }
+            workerSnapshots[workerId].status = 'checking'
+            workerSnapshots[workerId].lastResult = 'Inspecting page and target'
+            publishWorker(workerId)
+            state('searching', `Worker ${workerId + 1}: looking for the configured target.`)
+            const target = await pageEval<{ found: boolean; label: string; safe: boolean }>(view, targetScript(config.selector, config.targetText))
+            if (!target.found) throw new Error('No matching safe target was found.')
+            log('success', `Worker ${workerId + 1} found target: ${target.label || '(unlabeled control)'}`)
+            await waitWhilePaused(token)
+            state('clicking', `Worker ${workerId + 1}: clicking the matched target.`)
+            actionAttempted = true
+            const clickResult = await pageEval<{ clicked: boolean; reason?: string }>(view, clickScript)
+            if (!clickResult.clicked) throw new Error(clickResult.reason ?? 'Click skipped.')
+            state('verifying', `Worker ${workerId + 1}: checking the page after interaction.`)
+            await new Promise(resolve => setTimeout(resolve, 600))
+            const result = await pageEval<{ url: string; text: string }>(view, `({ url: location.href, text: document.body?.innerText?.slice(0, 20000) || '' })`)
+            const urlOk = !config.expectedUrl || result.url.includes(config.expectedUrl)
+            const textOk = !config.expectedText || result.text.toLowerCase().includes(config.expectedText.toLowerCase())
+            checkPassed = urlOk && textOk
+            if (!urlOk || !textOk) log('warning', `Worker ${workerId + 1}: verification did not match at ${result.url}`)
+            else log('success', `Worker ${workerId + 1}: verification passed at ${result.url}`)
+            succeeded = true
+            break
+          } catch (error) {
+            if (token !== runToken) throw new Error('Run stopped.')
+            const message = describeWorkerError(error, config.proxy.enabled)
+            workerSnapshots[workerId].lastError = message
+            publishWorker(workerId)
+            if (actionAttempted) { log('warning', `Worker ${workerId + 1}: click was attempted; suppressing retries to avoid repeating the action. ${message}`); break }
+            if (attempt < config.retries) log('warning', `Worker ${workerId + 1}: ${message} Retrying (${attempt + 1}/${config.retries}).`)
+            else log('error', `Worker ${workerId + 1}: ${message}`)
+          }
+        }
+        if (!succeeded) log('warning', `Worker ${workerId + 1}: URL check ended without a passing result.`)
+        if (checkPassed) passedCount++
+        await recordCheckResult(checkPassed)
+        completed++
+        workerSnapshots[workerId].completed++
+        workerSnapshots[workerId].status = checkPassed ? 'passed' : 'failed'
+        workerSnapshots[workerId].lastResult = checkPassed ? 'Check passed' : succeeded ? 'Loaded, but verification did not pass' : 'Page check failed'
+        publishWorker(workerId)
+        send({ kind: 'progress', current: completed, total, url })
+      }
+    })
+    await Promise.allSettled(workers)
+    if (token !== runToken && runToken === token + 1) state('stopped', 'Run stopped by user.')
+    else if (token === runToken) {
+      log('info', `Run complete: ${completed}/${total} checks completed (${passedCount} passed, ${completed - passedCount} failed).`)
+      state('complete', `Run finished: ${passedCount}/${completed} passed.`)
+    }
+  } catch (error) {
+    if (token !== runToken && runToken === token + 1) { state('stopped', 'Run stopped by user.'); return }
+    if (token !== runToken) return
+    const message = error instanceof Error ? error.message : 'Unexpected error.'
+    log('error', message); state('error', message)
+  } finally {
+    for (const snapshot of workerSnapshots) if (['queued', 'loading', 'waiting', 'checking'].includes(snapshot.status)) {
+      snapshot.status = token !== runToken ? 'stopped' : 'idle'
+      snapshot.lastResult = token !== runToken ? 'Stopped before task finished' : 'Run ended before next task'
+      publishWorker(snapshot.id)
+    }
+    if (token === runToken) {
+      activeWorkerCount = 0
+      send({ kind: 'workers', count: 0 })
+    }
+    await publishAnalytics()
+    for (const view of viewForWorker.values()) {
+      destroyView(view)
+    }
+    if (token === runToken) {
+      for (const view of browsers.values()) {
+        destroyView(view)
+      }
+      browsers.clear()
+    }
+  }
+}
+
+function createWindow() {
+  win = new BrowserWindow({ width: 1440, height: 940, minWidth: 1120, minHeight: 720, autoHideMenuBar: true, backgroundColor: '#f6f7f9', title: 'Open Web QA', webPreferences: { preload: join(__dirname, '../preload/index.cjs'), contextIsolation: true, sandbox: true, nodeIntegration: false } })
+  win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
+  win.webContents.on('will-navigate', (event, destination) => { if (app.isPackaged || !destination.startsWith('http://localhost:')) event.preventDefault() })
+  if (process.env.ELECTRON_RENDERER_URL) void win.loadURL(process.env.ELECTRON_RENDERER_URL)
+  else void win.loadFile(join(__dirname, '../renderer/index.html'))
+  win.on('resize', () => { if (browsers.size && win) win.webContents.send('browser:bounds') })
+  win.on('closed', () => { runToken++; paused = false; pauseWaiters.splice(0).forEach(resolve => resolve()); win = null; browsers.clear() })
+}
+
+
+  ipcMain.handle('internal:bridge-status', async (event) => {
+    assertAppSender(event.sender)
+    return bridge ? bridge.getStatus() : { active: false, host: '', port: 0, upstream: null, upstreamLabel: 'Direct mode (no upstream)', stats: { connections: 0, activeTunnels: 0, bytesIn: 0, bytesOut: 0 } }
+  })
+
+  ipcMain.handle('internal:toggle-bridge', async (event, enabled) => {
+    assertAppSender(event.sender)
+    try {
+      if (enabled && !bridge) {
+        bridge = new ProxyBridge()
+        if (pendingUpstream) bridge.setUpstream(pendingUpstream)
+        await bridge.start()
+      } else if (!enabled && bridge) {
+        bridge.stop()
+        bridge = null
+      }
+      return { success: true }
+    } catch (error) {
+      return { success: false, error: error instanceof Error ? error.message : 'Unknown' }
+    }
+  })
+
+  ipcMain.handle('internal:bridge-set-upstream', async (event, upstream) => {
+    assertAppSender(event.sender)
+    pendingUpstream = upstream
+    if (bridge) bridge.setUpstream(upstream)
+    return { success: true }
+  })
+
+  ipcMain.handle('internal:bridge-test', async (event) => {
+    assertAppSender(event.sender)
+    if (!bridge) return { ok: false, message: 'Bridge not running', latencyMs: null, exitIp: null }
+    return await bridge.testUpstream()
+  })
+
+
+app.whenReady().then(() => {
+  createWindow()
+  ipcMain.handle('analytics:get', async event => { assertAppSender(event.sender); await ensureAnalyticsLoaded(); return analyticsSnapshot() })
+  ipcMain.handle('settings:load', async event => {
+    assertAppSender(event.sender)
+    try {
+      const fs = await import('node:fs/promises')
+      const stored = JSON.parse(await fs.readFile(join(app.getPath('userData'), 'settings.json'), 'utf8'))
+      if (stored.proxy) stored.proxy.password = decryptSecret(stored.encryptedProxyPassword)
+      if (Array.isArray(stored.proxyProfiles)) stored.proxyProfiles = stored.proxyProfiles.map((profile: { proxy: ProxyConfig; encryptedPassword?: string }) => ({ ...profile, proxy: { ...profile.proxy, password: decryptSecret(profile.encryptedPassword) }, encryptedPassword: undefined }))
+      delete stored.encryptedProxyPassword
+      return stored
+    } catch { return {} }
+  })
+  ipcMain.handle('settings:save', async (event, settings) => {
+    assertAppSender(event.sender)
+    const settingsSaveSchema = configSchema.partial().extend({
+      url: z.string().optional(),
+      urls: z.array(z.string()).optional(),
+      expectedUrl: z.string().optional()
+    })
+    const safe = settingsSaveSchema.parse(settings)
+    const proxy = safe.proxy ? { ...safe.proxy, password: '' } : undefined
+    const encryptedProxyPassword = safe.proxy?.password ? encryptSecret(safe.proxy.password) : undefined
+    const proxyProfiles = safe.proxyProfiles?.map(profile => ({ ...profile, proxy: { ...profile.proxy, password: '' }, encryptedPassword: profile.proxy.password ? encryptSecret(profile.proxy.password) : undefined }))
+    const fs = await import('node:fs/promises')
+    await fs.mkdir(app.getPath('userData'), { recursive: true })
+    await fs.writeFile(join(app.getPath('userData'), 'settings.json'), JSON.stringify({ ...safe, proxy, proxyProfiles, encryptedProxyPassword }, null, 2), 'utf8')
+  })
+  ipcMain.handle('run:start', async (event, raw) => { assertAppSender(event.sender); const config = configSchema.parse(raw); safeUrl(config.url); config.urls.forEach(safeUrl); void run(config) })
+  ipcMain.handle('run:pause', event => { assertAppSender(event.sender); paused = true; state('waiting', 'Paused.'); log('info', 'Run paused.') })
+  ipcMain.handle('run:resume', event => { assertAppSender(event.sender); paused = false; pauseWaiters.splice(0).forEach(resolve => resolve()); log('info', 'Run resumed.') })
+  ipcMain.handle('run:stop', event => { assertAppSender(event.sender); runToken++; paused = false; pauseWaiters.splice(0).forEach(resolve => resolve()); for (const view of browsers.values()) view.webContents.stop(); log('warning', 'Run stopped.') })
+  ipcMain.handle('proxy:check', async (event, rawProxy, rawUrl) => {
+    assertAppSender(event.sender)
+    const proxy = proxySchema.parse(rawProxy)
+    const url = safeUrl(rawUrl)
+    if (!proxy.enabled) return { ok: true, message: 'Proxy is disabled; check not performed.' }
+    const ses = session.fromPartition(`proxy-check-${randomUUID()}`)
+    let view: WebContentsView | undefined
+    let repeatedAuthChallenge = false
+    try {
+      await ses.setProxy({ proxyRules: `${proxy.protocol === 'socks5' ? 'socks5' : proxy.protocol}://${proxy.host}:${proxy.port}` })
+      view = new WebContentsView({ webPreferences: { session: ses, contextIsolation: true, sandbox: true, nodeIntegration: false } })
+      ses.setPermissionRequestHandler((_contents, _permission, callback) => callback(false))
+      ses.setPermissionCheckHandler(() => false)
+      view.webContents.on('login', (loginEvent, _details, authInfo, callback) => {
+        if (!authInfo.isProxy) return
+        loginEvent.preventDefault()
+        if (!proxy.username || !proxy.password || repeatedAuthChallenge) { repeatedAuthChallenge = true; callback(); return }
+        repeatedAuthChallenge = true
+        callback(proxy.username, proxy.password)
+      })
+      const loadPromise = view.webContents.loadURL(url)
+      const timeoutPromise = new Promise((_, reject) => setTimeout(() => reject(new Error('Proxy check timed out after 15 seconds.')), 15000))
+      await Promise.race([loadPromise, timeoutPromise])
+      destroyView(view)
+      return { ok: true, message: 'The page loaded through the supplied proxy endpoint.' }
+    } catch (error) {
+      if (view) destroyView(view)
+      if (repeatedAuthChallenge && (!proxy.username || !proxy.password)) return { ok: false, message: 'The proxy requires a username and password. Enter them in Proxy settings.' }
+      if (repeatedAuthChallenge && /ERR_TOO_MANY_RETRIES|-375/.test(error instanceof Error ? error.message : '')) return { ok: false, message: 'The proxy rejected or repeatedly challenged the supplied credentials. Verify the endpoint and credentials with your proxy provider.' }
+      return { ok: false, message: error instanceof Error ? describeWorkerError(error, true) : 'Proxy connection failed. Verify the supplied endpoint.' }
+    }
+  })
+  ipcMain.on('browser:set-bounds', (event, raw) => {
+    if (event.sender !== win?.webContents) return
+    const parsed = boundsSchema.safeParse(raw)
+    if (!parsed.success) return
+    const panes = new Map(parsed.data.map(pane => [pane.worker, pane]))
+    for (const [worker, view] of browsers) {
+      const pane = panes.get(worker)
+      const visible = Boolean(pane?.visible && pane.width >= 10 && pane.height >= 10)
+      if (pane && visible) view.setBounds({ x: Math.round(pane.x), y: Math.round(pane.y), width: Math.round(pane.width), height: Math.round(pane.height) })
+      view.setVisible(visible)
+    }
+  })
+  app.on('activate', () => { if (BrowserWindow.getAllWindows().length === 0) createWindow() })
+})
+app.on('before-quit', () => { bridge?.stop(); bridge = null })
+app.on('window-all-closed', () => { if (process.platform !== 'darwin') app.quit() })

@@ -1,0 +1,491 @@
+import net from 'net'
+import http from 'http'
+import type { ProxyConfig } from '../shared/types'
+
+export type BridgeStats = {
+  connections: number
+  activeTunnels: number
+  bytesIn: number
+  bytesOut: number
+}
+
+export type BridgeStatus = {
+  active: boolean
+  host: string
+  port: number
+  upstream: ProxyConfig | null
+  upstreamLabel: string | null
+  stats: BridgeStats
+}
+
+type ParsedTarget = {
+  host: string
+  port: number
+  isConnect: boolean
+}
+
+// Per-connection relay binder. Each connection gets its own closure, so two
+// simultaneous tunnels can never bind into each other's socket bookkeeping.
+type BindRemote = (remote: net.Socket, initialPayload: Buffer | null) => void
+
+const HEAD_END = Buffer.from('\r\n\r\n')
+
+export class ProxyBridge {
+  private server: net.Server | null = null
+  private host: string
+  private port: number
+  private basePort: number
+  private isActive = false
+  private upstream: ProxyConfig | null = null
+  private activeSockets = new Set<net.Socket>()
+  private connections = 0
+  private bytesIn = 0
+  private bytesOut = 0
+
+  constructor(port: number = 8899, host: string = '127.0.0.1') {
+    this.host = host
+    this.port = port
+    this.basePort = port
+  }
+
+  setUpstream(upstream: ProxyConfig | null) {
+    this.upstream = upstream ? { ...upstream } : null
+  }
+
+  start() {
+    return new Promise<void>((resolve, reject) => {
+      if (this.isActive && this.server) { resolve(); return }
+      const startAttempt = (offset: number) => {
+        this.port = this.basePort + offset
+        const server = net.createServer(socket => this.handleConnection(socket))
+        server.on('error', err => {
+          const code = (err as NodeJS.ErrnoException).code
+          if (code === 'EADDRINUSE' && offset < 99) {
+            console.warn(`[ProxyBridge] ${this.host}:${this.port} is in use — trying ${this.basePort + offset + 1}`)
+            startAttempt(offset + 1)
+            return
+          }
+          console.error('[ProxyBridge] Server error:', err)
+          this.stop()
+          reject(err)
+        })
+        server.listen(this.port, this.host, () => {
+          this.server = server
+          this.isActive = true
+          console.log(`[ProxyBridge] Started on ${this.host}:${this.port}`)
+          resolve()
+        })
+      }
+      startAttempt(0)
+    })
+  }
+
+  private handleConnection(socket: net.Socket) {
+    this.connections += 1
+    this.activeSockets.add(socket)
+
+    const onSocketCleanup = () => { this.activeSockets.delete(socket) }
+    socket.once('close', onSocketCleanup)
+    socket.once('error', () => { onSocketCleanup(); socket.destroy() })
+
+    // Buffer until the request head is complete so the first bytes are never
+    // dropped, and so a CONNECT or a plain absolute-form HTTP request that
+    // arrives split across multiple TCP packets is parsed correctly.
+    let headBuf = Buffer.alloc(0)
+    let headConsumed = 0
+
+    const onData = (chunk: Buffer) => {
+      this.bytesIn += chunk.length
+      headBuf = Buffer.concat([headBuf, chunk])
+      if (headConsumed > 0) return // head already parsed; relay handles the rest
+
+      const endIdx = headBuf.indexOf(HEAD_END)
+      if (endIdx === -1) {
+        if (headBuf.length > 65536) { socket.destroy() } // guard against oversized/never-ending heads
+        return
+      }
+
+      const head = headBuf.subarray(0, endIdx + 4).toString('utf8')
+      const remainder = headBuf.subarray(endIdx + 4)
+      headConsumed = headBuf.length
+      headBuf = Buffer.alloc(0)
+
+      const target = this.parseTarget(head)
+      if (!target) {
+        socket.end('HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n')
+        return
+      }
+
+      const up = this.upstream
+      if (up && (up.protocol === 'http' || up.protocol === 'https')) {
+        this.handleHttpTunnel(socket, up, target, head, remainder, bindRemote)
+      } else if (up && up.protocol === 'socks5') {
+        this.handleSocks5Tunnel(socket, up, target, head, remainder, bindRemote)
+      } else {
+        this.handleDirect(socket, target, head, remainder, bindRemote)
+      }
+
+      // After the head is consumed, switch this socket into plain relay mode.
+      // Bytes that arrive before the upstream socket is bound are buffered in
+      // pendingRelay and flushed once bindRemote runs, so none are dropped.
+      socket.removeListener('data', onData)
+      socket.on('data', c => {
+        this.bytesIn += c.length
+        if (remote) {
+          if (!remote.write(c)) socket.pause()
+        } else {
+          pendingRelay.push(c)
+        }
+      })
+    }
+
+    let remote: net.Socket | null = null
+    let pendingRelay: Buffer[] = []
+    const bindRemote = (r: net.Socket, initialPayload: Buffer | null) => {
+      remote = r
+      this.activeSockets.add(r)
+      const cleanup = () => {
+        this.activeSockets.delete(r)
+        this.activeSockets.delete(socket)
+        r.destroy()
+        socket.destroy()
+      }
+      r.once('close', cleanup)
+      socket.once('close', cleanup)
+      r.on('error', () => cleanup())
+      socket.on('error', () => cleanup())
+      // Backpressure-aware relay in both directions.
+      socket.resume()
+      r.on('data', c => {
+        this.bytesOut += c.length
+        if (!socket.write(c)) r.pause()
+      })
+      socket.on('drain', () => r.resume())
+      r.on('drain', () => socket.resume())
+      // Flush bytes that were buffered while waiting for the upstream bind.
+      let out: Buffer | null = initialPayload && initialPayload.length > 0 ? initialPayload : null
+      if (pendingRelay.length) {
+        const buffered = Buffer.concat(pendingRelay)
+        pendingRelay = []
+        out = out ? Buffer.concat([out, buffered]) : buffered
+      }
+      if (out && out.length > 0) r.write(out)
+    }
+
+    // The handle* methods receive bindRemote and call it when the upstream
+    // socket is established.
+    socket.on('data', onData)
+  }
+
+  private handleHttpTunnel(socket: net.Socket, up: ProxyConfig, target: ParsedTarget, head: string, remainder: Buffer, bind: BindRemote) {
+    if (target.isConnect) {
+      const lines = [`CONNECT ${target.host}:${target.port} HTTP/1.1`, `Host: ${target.host}:${target.port}`]
+      if (up.username) lines.push(`Proxy-Authorization: Basic ${Buffer.from(`${up.username}:${up.password}`).toString('base64')}`)
+      lines.push('', '')
+      const upstreamSocket = net.connect({ port: up.port, host: up.host }, () => {
+        upstreamSocket.write(lines.join('\r\n'))
+      })
+      let respBuf = Buffer.alloc(0)
+      const onData = (chunk: Buffer) => {
+        respBuf = Buffer.concat([respBuf, chunk])
+        const endIdx = respBuf.indexOf(HEAD_END)
+        if (endIdx === -1) { if (respBuf.length > 65536) { socket.destroy(); upstreamSocket.destroy() } return }
+        const responseHead = respBuf.subarray(0, endIdx + 4).toString('utf8')
+        const rest = respBuf.subarray(endIdx + 4)
+        upstreamSocket.removeListener('data', onData)
+        if (!/^HTTP\/1\.[01] 2\d\d/.test(responseHead)) {
+          socket.write('HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n')
+          socket.destroy()
+          upstreamSocket.destroy()
+          return
+        }
+        // Rewrite 200 so the local client knows the tunnel is established.
+        socket.write('HTTP/1.1 200 Connection Established\r\n\r\n')
+        bind(upstreamSocket, rest)
+      }
+      upstreamSocket.on('data', onData)
+      upstreamSocket.on('error', () => { socket.destroy(); upstreamSocket.destroy() })
+      socket.on('close', () => upstreamSocket.destroy())
+    } else {
+      // Plain HTTP through an HTTP proxy: forward the original head (absolute
+      // form) plus any already-buffered body bytes.
+      const upstreamSocket = net.connect({ port: up.port, host: up.host }, () => {
+        const auth = up.username ? `Proxy-Authorization: Basic ${Buffer.from(`${up.username}:${up.password}`).toString('base64')}\r\n` : ''
+        const hasHost = /(^|\r\n)Host:/i.test(head)
+        const hostHeader = hasHost ? '' : `Host: ${target.host}:${target.port}\r\n`
+        upstreamSocket.write(auth + hostHeader + head + '\r\n')
+        bind(upstreamSocket, remainder.length ? remainder : null)
+      })
+      upstreamSocket.on('error', () => { socket.destroy(); upstreamSocket.destroy() })
+    }
+  }
+
+  private handleSocks5Tunnel(socket: net.Socket, up: ProxyConfig, target: ParsedTarget, head: string, remainder: Buffer, bind: BindRemote) {
+    const s = net.connect({ port: up.port, host: up.host })
+    let stage: 'greeting' | 'auth' | 'request' | 'done' = 'greeting'
+    let respBuf = Buffer.alloc(0)
+
+    // Advertise no-auth, and username/password when credentials are present —
+    // servers that mandate auth reject a no-auth-only offer with 0xFF.
+    s.on('connect', () => s.write(Buffer.from(up.username ? [5, 2, 0, 2] : [5, 1, 0])))
+    s.on('data', chunk => {
+      if (stage === 'done') return
+      respBuf = Buffer.concat([respBuf, chunk])
+      try {
+        if (stage === 'greeting' && respBuf.length >= 2) {
+          if (respBuf[0] !== 5) throw new Error('bad version')
+          if (respBuf[1] === 2) {
+            const u = up.username ?? ''
+            const p = up.password ?? ''
+            s.write(Buffer.concat([Buffer.from([1, u.length]), Buffer.from(u), Buffer.from([p.length]), Buffer.from(p)]))
+            respBuf = Buffer.alloc(0)
+            stage = 'auth'
+          } else if (respBuf[1] === 0) {
+            this.socksSendRequest(s, target)
+            respBuf = Buffer.alloc(0)
+            stage = 'request'
+          } else {
+            throw new Error('no acceptable auth method')
+          }
+          return
+        }
+        if (stage === 'auth' && respBuf.length >= 2) {
+          if (respBuf[1] !== 0) throw new Error('socks auth rejected')
+          this.socksSendRequest(s, target)
+          respBuf = Buffer.alloc(0)
+          stage = 'request'
+          return
+        }
+        if (stage === 'request' && respBuf.length >= 10) {
+          // Reply layout: VER(1) ATYP(1) then 4/5/19 bytes address, then 2 port
+          const atyp = respBuf[1]
+          let addrLen = -1
+          if (atyp === 1) addrLen = 6
+          else if (atyp === 3) { const len = respBuf[2]; addrLen = 1 + 1 + 1 + len + 2 }
+          else if (atyp === 4) addrLen = 6 + 16
+          const total = 2 + addrLen + 2
+          if (respBuf.length < total) return
+          if (respBuf[1] === 0) {
+            // Bound address; request accepted.
+            respBuf = respBuf.subarray(total)
+            stage = 'done'
+            if (target.isConnect) {
+              socket.write('HTTP/1.1 200 Connection Established\r\n\r\n')
+              bind(s, respBuf.length ? respBuf : null)
+            } else {
+              // Plain HTTP through SOCKS: forward the original request head.
+              s.write(head + '\r\n')
+              bind(s, Buffer.concat([respBuf, remainder]))
+            }
+          } else {
+            throw new Error(`socks connect rejected (code ${respBuf[1]})`)
+          }
+          return
+        }
+      } catch (err) {
+        console.error('[ProxyBridge] SOCKS5 handshake failed:', (err as Error).message)
+        socket.destroy()
+        s.destroy()
+      }
+    })
+    s.on('error', () => { socket.destroy(); s.destroy() })
+    socket.on('close', () => s.destroy())
+  }
+
+  private socksSendRequest(s: net.Socket, target: ParsedTarget) {
+    const isIpv4 = /^\d+\.\d+\.\d+\.\d+$/.test(target.host)
+    const hostBuf = isIpv4
+      ? Buffer.from(target.host.split('.').map(Number))
+      : Buffer.concat([Buffer.from([target.host.length]), Buffer.from(target.host)])
+    const request = Buffer.concat([
+      Buffer.from([5, 1, 0, isIpv4 ? 1 : 3]),
+      hostBuf,
+      Buffer.from([(target.port >> 8) & 0xff, target.port & 0xff])
+    ])
+    s.write(request)
+  }
+
+  private handleDirect(socket: net.Socket, target: ParsedTarget, head: string, remainder: Buffer, bind: BindRemote) {
+    const direct = net.connect({ port: target.port, host: target.host }, () => {
+      if (target.isConnect) {
+        socket.write('HTTP/1.1 200 Connection Established\r\n\r\n')
+        bind(direct, null)
+      } else {
+        direct.write(head + '\r\n')
+        bind(direct, remainder.length ? remainder : null)
+      }
+    })
+    direct.on('error', () => { socket.destroy(); direct.destroy() })
+    socket.on('close', () => direct.destroy())
+  }
+
+  private parseTarget(head: string): ParsedTarget | null {
+    const lines = head.split('\r\n')
+    const first = lines[0] ?? ''
+    const connect = first.match(/^CONNECT\s+([^:\s]+):(\d+)\s+HTTP\/\d/i)
+    if (connect) return { host: connect[1], port: Number(connect[2]), isConnect: true }
+
+    const plain = first.match(/^(GET|POST|PUT|DELETE|HEAD|OPTIONS)\s+(https?:\/\/([^:\/\s]+):(\d+)?)/i)
+    if (plain) {
+      const isHttps = plain[2].toLowerCase().startsWith('https:')
+      const port = plain[4] ? Number(plain[4]) : (isHttps ? 443 : 80)
+      return { host: plain[3], port, isConnect: isHttps }
+    }
+
+    // Origin-form request: rely on the Host header.
+    const origin = first.match(/^(GET|POST|PUT|DELETE|HEAD|OPTIONS)\s+\S+/i)
+    if (origin) {
+      const hostLine = lines.find(l => /^Host:/i.test(l))
+      const m = hostLine?.match(/^Host:\s*([^\s]+):(\d+)/i)
+      if (m) {
+        return { host: m[1], port: Number(m[2]) || 80, isConnect: false }
+      }
+      const hostOnly = hostLine?.match(/^Host:\s*([^:\s]+)\s*$/i)
+      if (hostOnly) return { host: hostOnly[1], port: 80, isConnect: false }
+    }
+    return null
+  }
+
+  stop() {
+    this.isActive = false
+    const server = this.server
+    this.server = null
+    if (server) server.close()
+    this.activeSockets.forEach(s => s.destroy())
+    this.activeSockets.clear()
+  }
+
+  getStatus(): BridgeStatus {
+    return {
+      active: this.isActive,
+      host: this.host,
+      port: this.port,
+      upstream: this.upstream,
+      upstreamLabel: this.upstream ? `${this.upstream.protocol.toUpperCase()} · ${this.upstream.host}:${this.upstream.port}` : 'Direct',
+      stats: {
+        connections: this.connections,
+        activeTunnels: Math.max(0, Math.floor(this.activeSockets.size / 2)),
+        bytesIn: this.bytesIn,
+        bytesOut: this.bytesOut
+      }
+    }
+  }
+
+  async testUpstream(): Promise<{ ok: boolean; message: string; latencyMs: number | null; exitIp: string | null }> {
+    const start = Date.now()
+    const up = this.upstream
+    if (!up) {
+      // Direct mode: just check outbound internet.
+      const exitIp = await this.fetchThrough(null, 'api.ipify.org', 80)
+      return { ok: exitIp !== null, message: exitIp ? `Direct mode. Exit IP: ${exitIp}` : 'Direct mode: could not reach api.ipify.org.', latencyMs: exitIp ? Date.now() - start : null, exitIp }
+    }
+    if (up.protocol === 'socks5') {
+      const exitIp = await this.fetchThroughSocks5(up, 'api.ipify.org', 80)
+      return { ok: exitIp !== null, message: exitIp ? `SOCKS5 tunnel OK. Exit IP: ${exitIp}` : 'SOCKS5 tunnel could not reach api.ipify.org.', latencyMs: exitIp ? Date.now() - start : null, exitIp }
+    }
+    // http/https proxy: GET with absolute-form URI through the proxy.
+    const exitIp = await this.fetchThroughProxy(up)
+    return { ok: exitIp !== null, message: exitIp ? `Connected. Exit IP: ${exitIp}` : `Proxy unreachable or refused the request.`, latencyMs: exitIp ? Date.now() - start : null, exitIp }
+  }
+
+  private fetchThrough(up: ProxyConfig | null, host: string, port: number): Promise<string | null> {
+    return new Promise(resolve => {
+      const req = http.request({ host, port, method: 'GET', path: '/', headers: { Host: host } }, res => {
+        let body = ''
+        res.on('data', c => { body += c })
+        res.on('end', () => resolve(body.trim() || null))
+      })
+      req.on('error', () => resolve(null))
+      req.setTimeout(8000, () => { req.destroy(); resolve(null) })
+      req.end()
+    })
+  }
+
+  private fetchThroughProxy(up: ProxyConfig): Promise<string | null> {
+    return new Promise(resolve => {
+      const auth = up.username ? `Proxy-Authorization: Basic ${Buffer.from(`${up.username}:${up.password}`).toString('base64')}` : ''
+      const req = http.request({
+        host: up.host,
+        port: up.port,
+        method: 'GET',
+        path: 'http://api.ipify.org/',
+        headers: { Host: 'api.ipify.org', ...(auth ? { [auth.split(':')[0]]: auth.split(': ').slice(1).join(': ') } : {}) }
+      }, res => {
+        let body = ''
+        res.on('data', c => { body += c })
+        res.on('end', () => resolve(res.statusCode === 200 ? body.trim() : null))
+      })
+      req.on('error', () => resolve(null))
+      req.setTimeout(8000, () => { req.destroy(); resolve(null) })
+      req.end()
+    })
+  }
+
+  private fetchThroughSocks5(up: ProxyConfig, host: string, port: number): Promise<string | null> {
+    return new Promise(resolve => {
+      const s = net.connect({ port: up.port, host: up.host }, () => {
+        s.write(Buffer.from(up.username ? [5, 2, 0, 2] : [5, 1, 0]))
+      })
+      let stage: 'greeting' | 'auth' | 'request' | 'done' = 'greeting'
+      let respBuf = Buffer.alloc(0)
+      let payload = ''
+      const timer = setTimeout(() => { s.destroy(); resolve(null) }, 10000)
+      s.on('data', chunk => {
+        if (stage === 'done') { payload += chunk.toString('utf8'); return }
+        respBuf = Buffer.concat([respBuf, chunk])
+        try {
+          if (stage === 'greeting' && respBuf.length >= 2) {
+            if (respBuf[1] === 2 && up.username) {
+              const u = up.username, p = up.password ?? ''
+              s.write(Buffer.concat([Buffer.from([1, u.length]), Buffer.from(u), Buffer.from([p.length]), Buffer.from(p)]))
+              respBuf = Buffer.alloc(0); stage = 'auth'; return
+            } else if (respBuf[1] === 0) {
+              this.socksSendRequestTo(s, host, port)
+              respBuf = Buffer.alloc(0); stage = 'request'; return
+            }
+            throw new Error('no acceptable socks auth')
+          }
+          if (stage === 'auth' && respBuf.length >= 2) {
+            if (respBuf[1] !== 0) throw new Error('socks auth rejected')
+            this.socksSendRequestTo(s, host, port)
+            respBuf = Buffer.alloc(0); stage = 'request'; return
+          }
+          if (stage === 'request') {
+            if (respBuf.length < 4) return
+            const rep = respBuf[1]
+            const atyp = respBuf[3]
+            let addrLen = -1
+            if (atyp === 1) addrLen = 6
+            else if (atyp === 3) {
+              if (respBuf.length < 5) return
+              addrLen = 1 + respBuf[4] + 2
+            }
+            else if (atyp === 4) addrLen = 18
+            const total = 4 + addrLen
+            if (addrLen < 0 || respBuf.length < total) return
+            if (rep === 0) {
+              respBuf = respBuf.subarray(total)
+              stage = 'done'
+              if (respBuf.length) payload += respBuf.toString('utf8')
+              s.write(`GET / HTTP/1.1\r\nHost: ${host}\r\nUser-Agent: open-web-qa/bridge-test\r\nConnection: close\r\n\r\n`)
+              return
+            }
+            throw new Error('socks connect rejected')
+          }
+        } catch { s.destroy(); clearTimeout(timer); resolve(null); return }
+      })
+      s.on('error', () => { clearTimeout(timer); resolve(null) })
+      s.on('close', () => { clearTimeout(timer); resolve(payload.trim() || null) })
+    })
+  }
+
+  private socksSendRequestTo(s: net.Socket, host: string, port: number) {
+    const isIpv4 = /^\d+\.\d+\.\d+\.\d+$/.test(host)
+    const hostBuf = isIpv4 ? Buffer.from(host.split('.').map(Number)) : Buffer.concat([Buffer.from([host.length]), Buffer.from(host)])
+    s.write(Buffer.concat([
+      Buffer.from([5, 1, 0, isIpv4 ? 1 : 3]),
+      hostBuf,
+      Buffer.from([(port >> 8) & 0xff, port & 0xff])
+    ]))
+  }
+}
