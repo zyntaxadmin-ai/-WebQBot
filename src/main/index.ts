@@ -9,6 +9,7 @@ import type { AnalyticsDay, AnalyticsSnapshot, LogEntry, ProxyConfig, ProxyProfi
 let win: BrowserWindow | null = null
 let bridge: ProxyBridge | null = null
 let pendingUpstream: any = null
+let pendingRequireUpstream = false
 const browsers = new Map<number, WebContentsView>()
 let runToken = 0
 let paused = false
@@ -20,7 +21,7 @@ let analyticsWriteQueue: Promise<void> = Promise.resolve()
 let analyticsFlushTimer: ReturnType<typeof setTimeout> | undefined
 const proxySchema = z.object({ enabled: z.boolean(), protocol: z.enum(['http', 'https', 'socks5']), host: z.string().max(253), port: z.number().int().min(1).max(65535), username: z.string().max(256), password: z.string().max(512) })
 const proxyProfileSchema = z.object({ id: z.string().max(128), name: z.string().max(256), proxy: proxySchema })
-const configSchema = z.object({ url: z.string().url().max(2048), urls: z.array(z.string().url().max(2048)), targetText: z.string().max(500), selector: z.string().max(500), waitSeconds: z.number().min(0).max(3600), cycles: z.number().int().min(1).max(Number.MAX_SAFE_INTEGER), retries: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER), workers: z.number().int().min(1).max(Number.MAX_SAFE_INTEGER), expectedText: z.string().max(1000), expectedUrl: z.string().max(2048), scrollQa: z.boolean(), fullPageScroll: z.boolean(), proxyAssignment: z.enum(['per-worker', 'shared']), proxy: proxySchema, proxyProfiles: z.array(proxyProfileSchema), selectedProxyProfileId: z.string().max(128) })
+const configSchema = z.object({ url: z.string().url().max(2048), urls: z.array(z.string().url().max(2048)), targetText: z.string().max(500), selector: z.string().max(500), waitSeconds: z.number().min(0).max(3600), cycles: z.number().int().min(1).max(Number.MAX_SAFE_INTEGER), retries: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER), workers: z.number().int().min(1).max(Number.MAX_SAFE_INTEGER), expectedText: z.string().max(1000), expectedUrl: z.string().max(2048), scrollQa: z.boolean(), fullPageScroll: z.boolean(), proxyAssignment: z.enum(['rotate', 'shared', 'per-worker']).transform(value => value === 'per-worker' ? 'rotate' as const : value), proxy: proxySchema, proxyProfiles: z.array(proxyProfileSchema), selectedProxyProfileId: z.string().max(128) })
 const boundsSchema = z.array(z.object({ worker: z.number().int().min(0), x: z.number(), y: z.number(), width: z.number(), height: z.number(), visible: z.boolean() }))
 const siteTrafficDaySchema = z.object({ pageViews: z.number().int().nonnegative().default(0), requests: z.number().int().nonnegative().default(0), responseBytes: z.number().int().nonnegative().default(0) })
 const analyticsDaySchema = z.object({ pageViews: z.number().int().nonnegative().default(0), checks: z.number().int().nonnegative().default(0), passed: z.number().int().nonnegative().default(0), failed: z.number().int().nonnegative().default(0), requests: z.number().int().nonnegative().default(0), responseBytes: z.number().int().nonnegative().default(0), sites: z.record(z.string(), siteTrafficDaySchema).default({}) })
@@ -167,8 +168,11 @@ function describeWorkerError(error: unknown, proxyEnabled: boolean) {
   return message
 }
 
-function assignWorkerProxies(config: RunConfig, workerCount: number): ProxyConfig[] {
-  if (!config.proxy.enabled || config.proxyAssignment === 'shared') return Array.from({ length: workerCount }, () => config.proxy)
+// Builds the pool of upstream proxies shared by every worker. Each page check takes the next proxy in the pool
+// (round-robin by task number), so the pool size does not depend on how many workers are running.
+function buildProxyPool(config: RunConfig): ProxyConfig[] {
+  if (!config.proxy.enabled) return []
+  if (config.proxyAssignment === 'shared') return [config.proxy]
   let candidates: ProxyProfile[] = [...config.proxyProfiles]
   if (config.selectedProxyProfileId !== 'manual') {
     const selectedIndex = candidates.findIndex(profile => profile.id === config.selectedProxyProfileId)
@@ -176,7 +180,6 @@ function assignWorkerProxies(config: RunConfig, workerCount: number): ProxyConfi
   } else if (config.proxy.host.trim() && config.proxy.port) {
     candidates = [{ id: 'manual', name: 'Manual settings', proxy: config.proxy }, ...candidates]
   }
-  if (!candidates.length && config.proxy.host.trim() && config.proxy.port) candidates = [{ id: 'manual', name: 'Manual settings', proxy: config.proxy }]
   const unique = new Map<string, ProxyConfig>()
   for (const profile of candidates) {
     const proxy = profile.proxy
@@ -184,13 +187,24 @@ function assignWorkerProxies(config: RunConfig, workerCount: number): ProxyConfi
     const key = `${proxy.protocol.toLowerCase()}|${proxy.host.trim().toLowerCase()}|${proxy.port}|${proxy.username.trim()}`
     if (!unique.has(key)) unique.set(key, proxy)
   }
-  if (unique.size < workerCount) throw new Error(`Per-worker proxy mode needs ${workerCount} distinct proxy profiles, but only ${unique.size} are available. Import more profiles or choose shared mode.`)
-  return [...unique.values()].slice(0, workerCount)
+  // The proxy switch is on, so never fall back to a direct connection: with no usable saved profile the manual
+  // settings are used and createBrowser reports what is wrong with them.
+  return unique.size ? [...unique.values()] : [config.proxy]
+}
+function describeProxy(proxy: ProxyConfig) { return proxy.enabled ? `${proxy.protocol}://${proxy.host}:${proxy.port}` : 'Direct connection' }
+// Clears everything a previous page check could leave behind in a worker's reused session before the next proxy is applied.
+async function resetSession(ses: Electron.Session) {
+  try { await ses.closeAllConnections() } catch { /* nothing to close */ }
+  try { await ses.clearAuthCache() } catch { /* ignore */ }
+  try { await ses.clearHostResolverCache() } catch { /* ignore */ }
+  try { await ses.clearStorageData() } catch { /* ignore */ }
+  try { await ses.clearCache() } catch { /* ignore */ }
 }
 
-async function createBrowser(config: RunConfig, worker: number, url: string, proxy: ProxyConfig = config.proxy, onRequestError?: (requestUrl: string, error: string, resourceType: string, fromCache: boolean) => void) {
+// `ses` is the worker's own session. It is reused across page checks (Electron cannot free a session once created, so a
+// new one per check would grow memory on long runs) and wiped by resetSession before each check; the proxy is set again here.
+async function createBrowser(config: RunConfig, worker: number, url: string, proxy: ProxyConfig, ses: Electron.Session, onRequestError?: (requestUrl: string, error: string, resourceType: string, fromCache: boolean) => void) {
   if (!win) throw new Error('The application window is unavailable.')
-  const ses = session.fromPartition(`open-web-qa-${randomUUID()}`)
   if (proxy.enabled) {
     const host = proxy.host.trim()
     if (!host || !proxy.port) throw new Error('Enter a proxy host and port, or turn proxy support off.')
@@ -343,28 +357,34 @@ async function run(config: RunConfig) {
   if (!Number.isSafeInteger(total)) { state('error', 'The URL and cycle combination is too large to represent safely.'); return }
   const hardwareWorkers = Math.max(1, Math.min(availableParallelism(), Math.floor(totalmem() / (512 * 1024 * 1024))))
   const concurrency = Math.max(1, Math.min(config.workers, hardwareWorkers, total))
-  let workerProxies: ProxyConfig[]
-  try { workerProxies = assignWorkerProxies(config, concurrency) }
-  catch (error) {
-    const message = error instanceof Error ? error.message : 'Could not assign proxy profiles to workers.'
-    log('error', message); state('error', message); return
-  }
+  // Every worker draws from one shared pool: check number N takes pool[N % pool size], and a retry takes the next
+  // proxy after the one that just failed. With 20 proxies and 10 workers all 20 proxies are used, not just 10.
+  const proxyPool = buildProxyPool(config)
+  const directProxy: ProxyConfig = { ...config.proxy, enabled: false }
+  const proxyFor = (taskIndex: number, attempt: number): ProxyConfig => proxyPool.length ? proxyPool[(taskIndex + attempt) % proxyPool.length] : directProxy
   if (!config.proxy.enabled && config.proxyProfiles.length > 0) {
-    log('warning', 'Upstream proxy toggle is off; running direct connections despite saved proxy profiles.')
+    log('warning', `The upstream proxy switch is OFF: all ${total} checks will connect directly from this computer's own IP, even though ${config.proxyProfiles.length} proxy profiles are saved. Turn on "Use an upstream proxy" to rotate through them.`)
   }
   let nextTask = 0
   let completed = 0
   let passedCount = 0
   const viewForWorker = new Map<number, WebContentsView>()
+  const sessionForWorker = new Map<number, Electron.Session>()
+  const closeWorkerView = (workerId: number) => {
+    const existing = viewForWorker.get(workerId)
+    viewForWorker.delete(workerId)
+    browsers.delete(workerId)
+    if (existing) destroyView(existing)
+  }
   const liveWorkers = new Set(Array.from({ length: concurrency }, (_, workerId) => workerId))
-  const workerSnapshots: WorkerSnapshot[] = Array.from({ length: concurrency }, (_, id) => ({ id, status: 'queued', url: '', proxy: workerProxies[id].enabled ? `${workerProxies[id].protocol}://${workerProxies[id].host}:${workerProxies[id].port}` : 'Direct connection', completed: 0, failedRequests: 0, lastLoadMs: 0, lastError: '', lastResult: 'Waiting for first task' }))
+  const workerSnapshots: WorkerSnapshot[] = Array.from({ length: concurrency }, (_, id) => ({ id, status: 'queued', url: '', proxy: proxyPool.length > 1 ? `Rotating pool of ${proxyPool.length} proxies` : describeProxy(proxyFor(0, 0)), completed: 0, failedRequests: 0, lastLoadMs: 0, lastError: '', lastResult: 'Waiting for first task' }))
   const publishWorker = (workerId: number) => send({ kind: 'worker-update', worker: { ...workerSnapshots[workerId] } })
   activeWorkerCount = liveWorkers.size
   send({ kind: 'workers', count: concurrency })
   workerSnapshots.forEach((_, workerId) => publishWorker(workerId))
   await publishAnalytics()
   log('info', `Queued ${total} page checks across ${urls.length} URL${urls.length === 1 ? '' : 's'}; using ${concurrency} resource-safe worker${concurrency === 1 ? '' : 's'}.`)
-  if (config.proxy.enabled) log('info', config.proxyAssignment === 'per-worker' ? `Assigned one distinct supplied proxy profile to each of ${concurrency} workers; each worker keeps its profile during this run.` : `Using the selected supplied proxy profile for all ${concurrency} workers.`)
+  if (config.proxy.enabled) log('info', proxyPool.length > 1 ? `Using a shared pool of ${proxyPool.length} proxies across ${concurrency} worker${concurrency === 1 ? '' : 's'}; each page check takes the next proxy in the pool, and retries move on to another one.` : `Using one proxy (${describeProxy(proxyPool[0])}) for all ${concurrency} worker${concurrency === 1 ? '' : 's'}.`)
   const clickScript = `(() => { const s = ${JSON.stringify(config.selector)}; const t = ${JSON.stringify(config.targetText)}.toLowerCase(); const protectedPattern = /\\b(pay|payment|purchase|checkout|subscribe|register|submit|confirm order|place order|donate|transfer)\\b/i; const nodes = s ? Array.from(document.querySelectorAll(s)) : Array.from(document.querySelectorAll('button, a, input[type=button], input[type=submit], [role=button], details > summary')); const el = nodes.find(node => { const label = (node.innerText || node.getAttribute('aria-label') || node.value || '').trim(); const safe = node.matches('[data-qa-safe="true"]') || node.matches('details > summary'); return !node.disabled && (!t || label.toLowerCase().includes(t)) && (safe || !protectedPattern.test(label)); }); if (!el) return { clicked: false, reason: 'Target changed or became unsafe.' }; el.click(); return { clicked: true } })()`
   try {
     state('loading', 'Opening isolated browser sessions.')
@@ -397,18 +417,23 @@ async function run(config: RunConfig) {
           let actionAttempted = false
           const loadStartedAt = Date.now()
           try {
-            let view = viewForWorker.get(workerId)
-            if (!view || view.webContents.isDestroyed()) {
-              const onRequestError = (requestUrl: string, errorCode: string, resourceType: string, fromCache: boolean) => {
-                workerSnapshots[workerId].failedRequests++
-                let host = 'Web resource'
-                try { host = new URL(requestUrl).host } catch { /* Keep the generic resource label. */ }
-                workerSnapshots[workerId].lastError = `${resourceType} ${host}: ${errorCode}${fromCache ? ' (cache)' : ''}`
-                publishWorker(workerId)
-              }
-              view = await createBrowser(config, workerId, url, workerProxies[workerId], onRequestError)
-              viewForWorker.set(workerId, view)
-            } else await view.webContents.loadURL(url)
+            const attemptProxy = proxyFor(taskIndex, attempt)
+            workerSnapshots[workerId].proxy = describeProxy(attemptProxy)
+            publishWorker(workerId)
+            log('info', `Worker ${workerId + 1}: check ${taskIndex + 1}/${total}${attempt ? ` (retry ${attempt})` : ''} via ${describeProxy(attemptProxy)}.`)
+            const onRequestError = (requestUrl: string, errorCode: string, resourceType: string, fromCache: boolean) => {
+              workerSnapshots[workerId].failedRequests++
+              let host = 'Web resource'
+              try { host = new URL(requestUrl).host } catch { /* Keep the generic resource label. */ }
+              workerSnapshots[workerId].lastError = `${resourceType} ${host}: ${errorCode}${fromCache ? ' (cache)' : ''}`
+              publishWorker(workerId)
+            }
+            closeWorkerView(workerId)
+            let workerSession = sessionForWorker.get(workerId)
+            if (!workerSession) { workerSession = session.fromPartition(`open-web-qa-${randomUUID()}`); sessionForWorker.set(workerId, workerSession) }
+            await resetSession(workerSession)
+            const view = await createBrowser(config, workerId, url, attemptProxy, workerSession, onRequestError)
+            viewForWorker.set(workerId, view)
             workerSnapshots[workerId].lastLoadMs = Date.now() - loadStartedAt
             await recordPageView(url)
             workerSnapshots[workerId].status = 'waiting'
@@ -461,6 +486,7 @@ async function run(config: RunConfig) {
             else log('error', `Worker ${workerId + 1}: ${message}`)
           }
         }
+        closeWorkerView(workerId)
         if (!succeeded) log('warning', `Worker ${workerId + 1}: URL check ended without a passing result.`)
         if (checkPassed) passedCount++
         await recordCheckResult(checkPassed)
@@ -519,7 +545,14 @@ function createWindow() {
 
   ipcMain.handle('internal:bridge-status', async (event) => {
     assertAppSender(event.sender)
-    return bridge ? bridge.getStatus() : { active: false, host: '', port: 0, upstream: null, upstreamLabel: 'Direct mode (no upstream)', stats: { connections: 0, activeTunnels: 0, bytesIn: 0, bytesOut: 0 } }
+    return bridge ? bridge.getStatus() : { active: false, host: '', port: 0, upstream: null, upstreamLabel: pendingUpstream ? `${String(pendingUpstream.protocol).toUpperCase()} · ${pendingUpstream.host}:${pendingUpstream.port}` : 'Direct', stats: { connections: 0, activeTunnels: 0, bytesIn: 0, bytesOut: 0, blocked: 0 }, requireUpstream: pendingRequireUpstream }
+  })
+
+  ipcMain.handle('internal:bridge-set-require-upstream', async (event, required) => {
+    assertAppSender(event.sender)
+    pendingRequireUpstream = Boolean(required)
+    if (bridge) bridge.setRequireUpstream(pendingRequireUpstream)
+    return { success: true }
   })
 
   ipcMain.handle('internal:toggle-bridge', async (event, enabled) => {
@@ -528,6 +561,7 @@ function createWindow() {
       if (enabled && !bridge) {
         bridge = new ProxyBridge()
         if (pendingUpstream) bridge.setUpstream(pendingUpstream)
+        bridge.setRequireUpstream(pendingRequireUpstream)
         await bridge.start()
       } else if (!enabled && bridge) {
         bridge.stop()
@@ -541,8 +575,8 @@ function createWindow() {
 
   ipcMain.handle('internal:bridge-set-upstream', async (event, upstream) => {
     assertAppSender(event.sender)
-    pendingUpstream = upstream
-    if (bridge) bridge.setUpstream(upstream)
+    pendingUpstream = upstream ? proxySchema.parse(upstream) : null
+    if (bridge) bridge.setUpstream(pendingUpstream)
     return { success: true }
   })
 

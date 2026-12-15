@@ -3,7 +3,7 @@ import { Activity, ArrowUpRight, BarChart3, Check, ChevronDown, CircleHelp, Cloc
 import type { ChangeEvent } from 'react'
 import type { AnalyticsSnapshot, LogEntry, ProxyProfile, RunConfig, WorkerSnapshot } from '../../shared/types'
 
-const defaults: RunConfig = { url: 'https://example.com', urls: [], targetText: 'Download', selector: '', waitSeconds: 2, cycles: 1, retries: 0, workers: 1, expectedText: '', expectedUrl: '', scrollQa: true, fullPageScroll: true, proxyAssignment: 'per-worker', proxy: { enabled: false, protocol: 'http', host: '', port: 8080, username: '', password: '' }, proxyProfiles: [], selectedProxyProfileId: 'manual' }
+const defaults: RunConfig = { url: 'https://example.com', urls: [], targetText: 'Download', selector: '', waitSeconds: 2, cycles: 1, retries: 0, workers: 1, expectedText: '', expectedUrl: '', scrollQa: true, fullPageScroll: true, proxyAssignment: 'rotate', proxy: { enabled: false, protocol: 'http', host: '', port: 8080, username: '', password: '' }, proxyProfiles: [], selectedProxyProfileId: 'manual' }
 const initialLogs: LogEntry[] = [{ id: 'a', time: new Date().toLocaleTimeString(), level: 'info', message: 'Workspace ready. Configure a page to begin.' }]
 type Tab = 'dashboard' | 'workflow' | 'advanced' | 'proxy' | 'proxies' | 'internal-proxy' | 'workers' | 'settings' | 'about'
 type DashboardRange = '7d' | '30d'
@@ -79,7 +79,7 @@ function WorkerManager({ workers, activeCount }: { workers: WorkerSnapshot[]; ac
   const statusLabel: Record<WorkerSnapshot['status'], string> = { queued: 'Queued', loading: 'Loading', waiting: 'Waiting', checking: 'Checking', passed: 'Passed', failed: 'Failed', idle: 'Idle', stopped: 'Stopped' }
   return <>
     <section className="dashboard-intro"><div><p className="eyebrow">RUN CONTROL</p><h2>Worker manager</h2><p className="muted">Current and most recent worker assignments and results.</p></div><span className="secure-note"><Users size={15}/> {activeCount} active</span></section>
-    <section className="worker-manager-grid"><article className="card worker-manager-summary"><span>Active now</span><strong>{activeCount.toLocaleString()}</strong><small>Worker sessions currently processing checks.</small></article><article className="card worker-manager-summary"><span>Visible records</span><strong>{workers.length.toLocaleString()}</strong><small>Workers from the current or most recent run.</small></article><article className="card worker-manager-summary"><span>Isolation</span><strong>Per worker</strong><small>Separate Electron session, cookies, cache, and assigned upstream endpoint.</small></article></section>
+    <section className="worker-manager-grid"><article className="card worker-manager-summary"><span>Active now</span><strong>{activeCount.toLocaleString()}</strong><small>Worker sessions currently processing checks.</small></article><article className="card worker-manager-summary"><span>Visible records</span><strong>{workers.length.toLocaleString()}</strong><small>Workers from the current or most recent run.</small></article><article className="card worker-manager-summary"><span>Isolation</span><strong>Per worker</strong><small>Separate Electron session per worker, wiped before every check; the proxy comes from the shared pool.</small></article></section>
     <section className="card worker-manager-card"><div className="dashboard-card-head"><div><h3>Worker assignments</h3><p>Proxy credentials are never displayed here.</p></div></div>{workers.length ? <div className="worker-manager-list">{workers.map(worker => <article className="worker-manager-row" key={worker.id}><div className="worker-number"><Users size={16}/><b>Worker {worker.id + 1}</b></div><div><span className="worker-meta-label">Status</span><span className={`worker-status ${worker.status}`}>{statusLabel[worker.status]}</span></div><div><span className="worker-meta-label">Current/last host</span><b className="worker-host">{worker.url || 'Waiting for assignment'}</b></div><div><span className="worker-meta-label">Proxy route</span><b className="worker-host">{worker.proxy}</b></div><div><span className="worker-meta-label">Checks completed</span><b>{worker.completed.toLocaleString()}</b></div><div className="worker-result"><span className="worker-meta-label">Last result · load {worker.lastLoadMs ? `${worker.lastLoadMs} ms` : '—'} · resource warnings {worker.failedRequests}</span><span>{worker.lastResult}</span>{worker.lastError && <small title={worker.lastError}>{worker.lastError}</small>}</div></article>)}</div> : <div className="proxy-manager-empty"><Users size={23}/><b>No worker run yet</b><span>Start a QA run to see its active worker assignments and results.</span></div>}<p className="proxy-manager-note">A different proxy profile only means a different supplied endpoint. Whether endpoints use different public IPs depends on your proxy provider. Resource warnings can refer to optional fonts, images, or other subresources; the Failed worker status is reserved for a page check that does not pass.</p></section>
   </>
 }
@@ -150,7 +150,8 @@ function App() {
   const [proxyStatuses, setProxyStatuses] = useState<Record<string, ProxyCheckStatus>>({})
   const [checkingProxyList, setCheckingProxyList] = useState(false)
   const [engineActive, setEngineActive] = useState(false)
-  const [engineStatus, setEngineStatus] = useState<{ active?: boolean; host?: string; port?: number; upstreamLabel?: string | null; stats?: { connections: number; activeTunnels: number; bytesIn: number; bytesOut: number } } | null>(null)
+  const [settingsLoaded, setSettingsLoaded] = useState(false)
+  const [engineStatus, setEngineStatus] = useState<{ active?: boolean; host?: string; port?: number; upstreamLabel?: string | null; requireUpstream?: boolean; stats?: { connections: number; activeTunnels: number; bytesIn: number; bytesOut: number; blocked?: number } } | null>(null)
   const [engineLoading, setEngineLoading] = useState(false)
   const proxyFileRef = useRef<HTMLInputElement>(null)
   const stageRef = useRef<HTMLDivElement>(null)
@@ -173,7 +174,8 @@ function App() {
     window.desktop.setBrowserBounds(panes)
   }, [])
   useEffect(() => {
-    void window.desktop.loadSettings().then(saved => setConfig(current => ({ ...current, ...saved, proxy: { ...current.proxy, ...(saved.proxy ?? {}) } })))
+    // Older versions saved the assignment mode as 'per-worker'; it is now the shared rotating pool ('rotate').
+    void window.desktop.loadSettings().then(saved => setConfig(current => ({ ...current, ...saved, proxyAssignment: (saved.proxyAssignment as string | undefined) === 'shared' ? 'shared' : 'rotate', proxy: { ...current.proxy, ...(saved.proxy ?? {}) } }))).finally(() => setSettingsLoaded(true))
     let receivedAnalyticsEvent = false
     void window.desktop.getAnalytics().then(snapshot => { if (!receivedAnalyticsEvent) setAnalytics(snapshot) })
     const unsubscribe = window.desktop.onRunEvent(event => {
@@ -278,6 +280,14 @@ function App() {
     }
   }, [])
 
+  // The bridge must always use the profile the UI shows as selected. Importing a list, picking a profile on the Proxy
+  // tab or in the Proxy manager, and restarting the app all change the selection, so the bridge is told every time.
+  useEffect(() => {
+    if (!settingsLoaded) return
+    const selected = config.selectedProxyProfileId === 'manual' ? undefined : config.proxyProfiles.find(item => item.id === config.selectedProxyProfileId)
+    void window.desktop.invoke('internal:bridge-set-upstream', selected ? selected.proxy : null).then(() => checkEngineStatus()).catch(() => undefined)
+  }, [settingsLoaded, config.selectedProxyProfileId, config.proxyProfiles, checkEngineStatus])
+
   useEffect(() => {
     void checkEngineStatus()
     const interval = setInterval(() => {
@@ -350,23 +360,21 @@ function App() {
                       const id = e.target.value
                       selectProxyProfile(id)
                       const prof = config.proxyProfiles.find(p => p.id === id)
-                      if (prof) {
-                        void window.desktop.invoke('internal:bridge-set-upstream', prof.proxy)
-                        setStatus(`Bridge upstream updated to: ${prof.name}`)
-                      } else {
-                        void window.desktop.invoke('internal:bridge-set-upstream', null)
-                        setStatus('Bridge set to direct mode')
-                      }
+                      setStatus(prof ? `Bridge upstream updated to: ${prof.name}` : 'Bridge set to direct mode')
                     }}
                   >
                     <option value="manual">Direct Connection (No Upstream)</option>
                     {config.proxyProfiles.map(p => <option key={p.id} value={p.id}>{p.name} ({p.proxy.protocol.toUpperCase()} {p.proxy.host}:{p.proxy.port})</option>)}
                   </select>
-                  <small style={{display: 'block', marginTop: '6px', color: 'var(--muted, #94a3b8)'}}>
-                    {config.selectedProxyProfileId === 'manual' 
-                      ? 'The bridge will tunnel connections directly without an upstream proxy.' 
-                      : `All traffic passing through 127.0.0.1:${engineStatus?.port || 8899} will be securely forwarded via this upstream proxy profile.`}
+                  <small style={{display: 'block', marginTop: '6px', color: engineStatus?.upstreamLabel === 'Direct' ? '#f59e0b' : 'var(--muted, #94a3b8)'}}>
+                    {engineStatus?.upstreamLabel === 'Direct'
+                      ? 'Active route: DIRECT. Traffic through the bridge leaves from this computer’s own IP address.'
+                      : `Active route (reported by the bridge itself): ${engineStatus?.upstreamLabel ?? 'unknown'}. All traffic through 127.0.0.1:${engineStatus?.port || 8899} is forwarded via this upstream.`}
                   </small>
+                  <label style={{display: 'flex', alignItems: 'center', gap: '8px', marginTop: '10px', fontSize: '13px'}}>
+                    <input type="checkbox" checked={Boolean(engineStatus?.requireUpstream)} onChange={e => { void window.desktop.invoke('internal:bridge-set-require-upstream', e.target.checked).then(() => checkEngineStatus()) }}/>
+                    <span>Block connections while no upstream proxy is set (never fall back to this computer&apos;s own IP){engineStatus?.stats?.blocked ? ` · ${engineStatus.stats.blocked} blocked so far` : ''}</span>
+                  </label>
                 </div>
               </div>
 
@@ -432,7 +440,7 @@ function App() {
                 </div>
                 {proxyImportMessage && <p className="import-message">{proxyImportMessage}</p>}
                 {config.proxyProfiles.length > 0 && <p className="profile-note">{config.proxyProfiles.length} saved proxy profiles. Passwords are encrypted in local settings.</p>}
-                <div className="field worker-proxy-assignment"><label className="field-label" htmlFor="proxy-assignment">Worker proxy assignment</label><select id="proxy-assignment" value={config.proxyAssignment} onChange={e => update('proxyAssignment', e.target.value as RunConfig['proxyAssignment'])}><option value="per-worker">One distinct profile per worker</option><option value="shared">Use the selected profile for all workers</option></select><small>{config.proxyAssignment === 'per-worker' ? 'Needs one distinct saved endpoint for each active worker. The worker keeps its endpoint for this run.' : 'All workers will share the currently selected proxy endpoint.'} Your provider controls whether endpoints have distinct exit IPs.</small></div>
+                <div className="field worker-proxy-assignment"><label className="field-label" htmlFor="proxy-assignment">Worker proxy assignment</label><select id="proxy-assignment" value={config.proxyAssignment} onChange={e => update('proxyAssignment', e.target.value as RunConfig['proxyAssignment'])}><option value="rotate">Rotate through all saved proxies (shared pool)</option><option value="shared">Use the selected profile for all workers</option></select><small>{config.proxyAssignment === 'rotate' ? 'All workers share the saved proxy pool. Each page check takes the next proxy, so every saved proxy is used even with fewer workers (20 proxies, 10 workers: all 20 are used). A retry moves on to a different proxy.' : 'All workers will share the currently selected proxy endpoint.'} Your provider controls whether endpoints have distinct exit IPs.</small></div>
                 <label className="toggle-row"><span><b>Use an upstream proxy</b><small>Requires an endpoint from your proxy provider</small></span><input type="checkbox" checked={config.proxy.enabled} onChange={e => updateProxy('enabled', e.target.checked)}/></label>
                 {config.proxy.enabled && <><div className="field-row"><div className="field protocol"><label className="field-label">Protocol</label><select value={config.proxy.protocol} onChange={e => updateProxy('protocol', e.target.value as RunConfig['proxy']['protocol'])}><option value="http">HTTP</option><option value="https">HTTPS</option><option value="socks5">SOCKS5</option></select></div><div className="field flex-1"><label className="field-label">Proxy host</label><input className="plain-input" value={config.proxy.host} onChange={e => updateProxy('host', e.target.value)} placeholder="proxy.example.net"/></div><div className="field port"><label className="field-label">Port</label><input className="plain-input" type="number" value={config.proxy.port} onChange={e => updateProxy('port', Number(e.target.value))}/></div></div><div className="field-row"><div className="field flex-1"><label className="field-label">Username <span className="optional">Optional</span></label><input className="plain-input" value={config.proxy.username} onChange={e => updateProxy('username', e.target.value)}/></div><div className="field flex-1"><label className="field-label">Password <span className="optional">Optional</span></label><input className="plain-input" type="password" value={config.proxy.password} onChange={e => updateProxy('password', e.target.value)}/></div></div><div className="proxy-actions"><button className="secondary-button" onClick={() => void checkProxy()}><Activity size={14}/> Check endpoint</button><span>{proxyMessage || 'The app does not provide a proxy server.'}</span></div></>}
               </div>}

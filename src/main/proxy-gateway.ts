@@ -7,6 +7,7 @@ export type BridgeStats = {
   activeTunnels: number
   bytesIn: number
   bytesOut: number
+  blocked: number
 }
 
 export type BridgeStatus = {
@@ -16,6 +17,7 @@ export type BridgeStatus = {
   upstream: ProxyConfig | null
   upstreamLabel: string | null
   stats: BridgeStats
+  requireUpstream: boolean
 }
 
 type ParsedTarget = {
@@ -26,7 +28,10 @@ type ParsedTarget = {
 
 // Per-connection relay binder. Each connection gets its own closure, so two
 // simultaneous tunnels can never bind into each other's socket bookkeeping.
-type BindRemote = (remote: net.Socket, initialPayload: Buffer | null) => void
+// toRemote: bytes that must go to the remote side (e.g. a request body the client already sent).
+// toClient: bytes the remote side already sent that must go back to the local client (e.g. data that
+// arrived in the same packet as the proxy's CONNECT/SOCKS reply). The two must never be mixed up.
+type BindRemote = (remote: net.Socket, toRemote: Buffer | null, toClient?: Buffer | null) => void
 
 const HEAD_END = Buffer.from('\r\n\r\n')
 
@@ -41,6 +46,10 @@ export class ProxyBridge {
   private connections = 0
   private bytesIn = 0
   private bytesOut = 0
+  private blocked = 0
+  // When true, a connection that arrives while no upstream proxy is set is refused instead of
+  // silently leaving from this computer's own IP.
+  private requireUpstream = false
 
   constructor(port: number = 8899, host: string = '127.0.0.1') {
     this.host = host
@@ -50,6 +59,10 @@ export class ProxyBridge {
 
   setUpstream(upstream: ProxyConfig | null) {
     this.upstream = upstream ? { ...upstream } : null
+  }
+
+  setRequireUpstream(required: boolean) {
+    this.requireUpstream = required
   }
 
   start() {
@@ -117,6 +130,12 @@ export class ProxyBridge {
       }
 
       const up = this.upstream
+      if (!up && this.requireUpstream) {
+        this.blocked += 1
+        console.warn(`[ProxyBridge] Refused ${target.host}:${target.port}: no upstream proxy is set and "block when no upstream" is on.`)
+        socket.end('HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n')
+        return
+      }
       if (up && (up.protocol === 'http' || up.protocol === 'https')) {
         this.handleHttpTunnel(socket, up, target, head, remainder, bindRemote)
       } else if (up && up.protocol === 'socks5') {
@@ -141,7 +160,7 @@ export class ProxyBridge {
 
     let remote: net.Socket | null = null
     let pendingRelay: Buffer[] = []
-    const bindRemote = (r: net.Socket, initialPayload: Buffer | null) => {
+    const bindRemote = (r: net.Socket, toRemote: Buffer | null, toClient: Buffer | null = null) => {
       remote = r
       this.activeSockets.add(r)
       const cleanup = () => {
@@ -163,7 +182,8 @@ export class ProxyBridge {
       socket.on('drain', () => r.resume())
       r.on('drain', () => socket.resume())
       // Flush bytes that were buffered while waiting for the upstream bind.
-      let out: Buffer | null = initialPayload && initialPayload.length > 0 ? initialPayload : null
+      if (toClient && toClient.length > 0) socket.write(toClient)
+      let out: Buffer | null = toRemote && toRemote.length > 0 ? toRemote : null
       if (pendingRelay.length) {
         const buffered = Buffer.concat(pendingRelay)
         pendingRelay = []
@@ -201,7 +221,8 @@ export class ProxyBridge {
         }
         // Rewrite 200 so the local client knows the tunnel is established.
         socket.write('HTTP/1.1 200 Connection Established\r\n\r\n')
-        bind(upstreamSocket, rest)
+        // `rest` came from the upstream and goes to the client; `remainder` came from the client and goes upstream.
+        bind(upstreamSocket, remainder.length ? remainder : null, rest)
       }
       upstreamSocket.on('data', onData)
       upstreamSocket.on('error', () => { socket.destroy(); upstreamSocket.destroy() })
@@ -210,10 +231,13 @@ export class ProxyBridge {
       // Plain HTTP through an HTTP proxy: forward the original head (absolute
       // form) plus any already-buffered body bytes.
       const upstreamSocket = net.connect({ port: up.port, host: up.host }, () => {
-        const auth = up.username ? `Proxy-Authorization: Basic ${Buffer.from(`${up.username}:${up.password}`).toString('base64')}\r\n` : ''
-        const hasHost = /(^|\r\n)Host:/i.test(head)
-        const hostHeader = hasHost ? '' : `Host: ${target.host}:${target.port}\r\n`
-        upstreamSocket.write(auth + hostHeader + head + '\r\n')
+        // Extra headers must come AFTER the request line; putting them first makes the proxy reject the request (400).
+        const lines = head.replace(/\r\n\r\n$/, '').split('\r\n')
+        const headers = up.username ? lines.slice(1).filter(line => !/^Proxy-Authorization:/i.test(line)) : lines.slice(1)
+        const extra: string[] = []
+        if (up.username) extra.push(`Proxy-Authorization: Basic ${Buffer.from(`${up.username}:${up.password}`).toString('base64')}`)
+        if (!headers.some(line => /^Host:/i.test(line))) extra.push(`Host: ${target.host}:${target.port}`)
+        upstreamSocket.write([lines[0], ...extra, ...headers].join('\r\n') + '\r\n\r\n')
         bind(upstreamSocket, remainder.length ? remainder : null)
       })
       upstreamSocket.on('error', () => { socket.destroy(); upstreamSocket.destroy() })
@@ -256,26 +280,28 @@ export class ProxyBridge {
           stage = 'request'
           return
         }
-        if (stage === 'request' && respBuf.length >= 10) {
-          // Reply layout: VER(1) ATYP(1) then 4/5/19 bytes address, then 2 port
-          const atyp = respBuf[1]
-          let addrLen = -1
-          if (atyp === 1) addrLen = 6
-          else if (atyp === 3) { const len = respBuf[2]; addrLen = 1 + 1 + 1 + len + 2 }
-          else if (atyp === 4) addrLen = 6 + 16
-          const total = 2 + addrLen + 2
+        if (stage === 'request') {
+          // Reply layout: VER(1) REP(1) RSV(1) ATYP(1), then the bound address (4 bytes, 1+len bytes or 16 bytes), then 2 port bytes.
+          if (respBuf.length < 5) return
+          const atyp = respBuf[3]
+          let total = -1
+          if (atyp === 1) total = 4 + 4 + 2
+          else if (atyp === 3) total = 4 + 1 + respBuf[4] + 2
+          else if (atyp === 4) total = 4 + 16 + 2
+          if (total < 0) throw new Error('bad address type in reply')
           if (respBuf.length < total) return
           if (respBuf[1] === 0) {
             // Bound address; request accepted.
             respBuf = respBuf.subarray(total)
             stage = 'done'
+            // respBuf holds bytes the remote already sent (-> client); remainder holds bytes the client already sent (-> remote).
             if (target.isConnect) {
               socket.write('HTTP/1.1 200 Connection Established\r\n\r\n')
-              bind(s, respBuf.length ? respBuf : null)
+              bind(s, remainder.length ? remainder : null, respBuf.length ? respBuf : null)
             } else {
-              // Plain HTTP through SOCKS: forward the original request head.
-              s.write(head + '\r\n')
-              bind(s, Buffer.concat([respBuf, remainder]))
+              // Plain HTTP through SOCKS: forward the original request head exactly as received (it already ends in a blank line).
+              s.write(head)
+              bind(s, remainder.length ? remainder : null, respBuf.length ? respBuf : null)
             }
           } else {
             throw new Error(`socks connect rejected (code ${respBuf[1]})`)
@@ -309,9 +335,10 @@ export class ProxyBridge {
     const direct = net.connect({ port: target.port, host: target.host }, () => {
       if (target.isConnect) {
         socket.write('HTTP/1.1 200 Connection Established\r\n\r\n')
-        bind(direct, null)
+        bind(direct, remainder.length ? remainder : null)
       } else {
-        direct.write(head + '\r\n')
+        // `head` already ends in a blank line; adding another would shift the start of any request body by two bytes.
+        direct.write(head)
         bind(direct, remainder.length ? remainder : null)
       }
     })
@@ -366,8 +393,10 @@ export class ProxyBridge {
         connections: this.connections,
         activeTunnels: Math.max(0, Math.floor(this.activeSockets.size / 2)),
         bytesIn: this.bytesIn,
-        bytesOut: this.bytesOut
-      }
+        bytesOut: this.bytesOut,
+        blocked: this.blocked
+      },
+      requireUpstream: this.requireUpstream
     }
   }
 

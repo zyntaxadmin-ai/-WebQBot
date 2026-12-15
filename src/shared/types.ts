@@ -8,7 +8,8 @@ export type ProxyConfig = {
 }
 
 export type ProxyProfile = { id: string; name: string; proxy: ProxyConfig }
-export type ProxyAssignment = 'per-worker' | 'shared'
+// 'rotate': all workers share the saved proxy pool and each page check takes the next proxy. 'shared': one proxy for everything.
+export type ProxyAssignment = 'rotate' | 'shared'
 
 export type RunConfig = {
   url: string
