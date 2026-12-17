@@ -94,6 +94,8 @@ export class ProxyBridge {
   private currentExitNodeId: string | null = null
   // Track source origins for stats
   private sourceStats: Map<string, { total: number; healthy: number }> = new Map()
+  // Track source origins for stats
+  private sourceStats: Map<string, { total: number; healthy: number }> = new Map()
 
   constructor(port: number = 8899, host: string = '127.0.0.1') {
     this.host = host

@@ -20,7 +20,8 @@ const fingerprintCheckScripts = {
   checkPlatform: () => {
     const ua = navigator.userAgent
     const platform = navigator.platform
-    const osCpu = navigator.oscpu
+    // Use type assertion for oscpu which may not exist on all Navigator types
+    const osCpu = (navigator as any).oscpu || ''
     return { ua, platform, osCpu }
   },
 
@@ -501,9 +502,9 @@ async function run(config: RunConfig) {
     // Verify the exit node's IP is reachable and not leaking
     try {
       const tester = bridge ?? makeTestBridge()
-      const testResult = await tester.testExitNode(vpnNodeId!)
+      const testResult = await tester.testExitNode(vpnNodeId ?? '')
       if (!testResult.ok) {
-        log('warning', `Selected VPN exit node ${vpnNode.name} failed connectivity test. Using direct connection or prompting user.`)
+        log('warning', 'Selected VPN exit node failed connectivity test. Using direct connection or prompting user.')
         vpnNode = null
         vpnNodeId = null
       } else {

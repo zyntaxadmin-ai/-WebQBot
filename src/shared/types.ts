@@ -1,6 +1,6 @@
 export type ProxyConfig = {
   enabled: boolean
-  protocol: 'http' | 'https' | 'socks5'
+  protocol: 'http' | 'https' | 'socks5' | 'wireguard'
   host: string
   port: number
   username: string
@@ -37,7 +37,7 @@ export type ExitNode = {
   speedBps?: number     // measured speed in bits per second
   pingMs?: number       // measured ping to the server
   // User preferences
-  isFavorite: boolean
+  isFavorite?: boolean
   // Associated credentials (encrypted)
   username?: string
   password?: string
