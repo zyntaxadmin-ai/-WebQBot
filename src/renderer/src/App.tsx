@@ -1,9 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { Activity, ArrowUpRight, BarChart3, Check, ChevronDown, CircleHelp, Clock3, Cpu, Download, Globe2, HardDrive, Info, Layers3, LockKeyhole, Network, Pause, Play, RefreshCw, Search, Settings2, ShieldCheck, Square, Trash2, Upload, Users, X } from 'lucide-react'
+import { Activity, ArrowUpRight, BarChart3, Check, ChevronDown, CircleHelp, Clock3, Cpu, Download, Globe2, HardDrive, Info, Layers3, LockKeyhole, Network, Pause, Play, Plus, RefreshCw, Search, Settings2, ShieldCheck, Square, Trash2, Upload, Users, X } from 'lucide-react'
 import type { ChangeEvent } from 'react'
-import type { AnalyticsSnapshot, LogEntry, ProxyProfile, RunConfig, WorkerSnapshot } from '../../shared/types'
+import type { AnalyticsSnapshot, ExitNode, LogEntry, ProxyProfile, RunConfig, WorkerSnapshot } from '../../shared/types'
 
-const defaults: RunConfig = { url: 'https://example.com', urls: [], targetText: 'Download', selector: '', waitSeconds: 2, cycles: 1, retries: 0, workers: 1, expectedText: '', expectedUrl: '', scrollQa: true, fullPageScroll: true, proxyAssignment: 'rotate', proxy: { enabled: false, protocol: 'http', host: '', port: 8080, username: '', password: '' }, proxyProfiles: [], selectedProxyProfileId: 'manual' }
+const defaults: RunConfig = { url: 'https://example.com', urls: [], targetText: 'Download', selector: '', waitSeconds: 2, cycles: 1, retries: 0, workers: 1, expectedText: '', expectedUrl: '', scrollQa: true, fullPageScroll: true, proxyAssignment: 'rotate', proxy: { enabled: false, protocol: 'http', host: '', port: 8080, username: '', password: '' }, proxyProfiles: [], selectedProxyProfileId: 'manual', rateLimitMs: 0, maxQueueDepth: 1000, sessionReuse: false, stickyProxy: false, captureScreenshot: false, exploreMode: false, exploreSeconds: 10, scrollChance: 70, clickChance: 70, vpnExitNodeId: null }
 const initialLogs: LogEntry[] = [{ id: 'a', time: new Date().toLocaleTimeString(), level: 'info', message: 'Workspace ready. Configure a page to begin.' }]
 type Tab = 'dashboard' | 'workflow' | 'advanced' | 'proxy' | 'proxies' | 'internal-proxy' | 'workers' | 'settings' | 'about'
 type DashboardRange = '7d' | '30d'
@@ -151,8 +151,13 @@ function App() {
   const [checkingProxyList, setCheckingProxyList] = useState(false)
   const [engineActive, setEngineActive] = useState(false)
   const [settingsLoaded, setSettingsLoaded] = useState(false)
-  const [engineStatus, setEngineStatus] = useState<{ active?: boolean; host?: string; port?: number; upstreamLabel?: string | null; requireUpstream?: boolean; stats?: { connections: number; activeTunnels: number; bytesIn: number; bytesOut: number; blocked?: number } } | null>(null)
+  const [engineStatus, setEngineStatus] = useState<{ active?: boolean; host?: string; port?: number; upstreamLabel?: string | null; requireUpstream?: boolean; stats?: { connections: number; activeTunnels: number; bytesIn: number; bytesOut: number; blocked?: number }; exitNodes?: ExitNode[]; currentExitNode?: ExitNode | null } | null>(null)
   const [engineLoading, setEngineLoading] = useState(false)
+  const [exitNodeStatuses, setExitNodeStatuses] = useState<Record<string, { state: 'unchecked' | 'checking' | 'working' | 'failed'; message: string; latencyMs?: number; ip?: string; checkedAt?: string }>>({})
+  const [checkingAllExitNodes, setCheckingAllExitNodes] = useState(false)
+  const [exitNodeInput, setExitNodeInput] = useState<{ name: string; country: string; city: string; host: string; port: number; protocol: 'http' | 'https' | 'socks5'; username: string; password: string }>({ name: '', country: '', city: '', host: '', port: 8080, protocol: 'http', username: '', password: '' })
+  const [exitNodeImportMessage, setExitNodeImportMessage] = useState('')
+  const exitNodeFileRef = useRef<HTMLInputElement>(null)
   const proxyFileRef = useRef<HTMLInputElement>(null)
   const stageRef = useRef<HTMLDivElement>(null)
   const updateBounds = useCallback(() => {
@@ -186,7 +191,8 @@ function App() {
       }
       if (event.kind === 'progress') setProgress(event)
       if (event.kind === 'workers') setActiveWorkers(event.count)
-      if (event.kind === 'worker-update') setWorkerSnapshots(current => { const next = [...current]; next[event.worker.id] = event.worker; return next })
+      if (event.kind === 'worker-update') setWorkerSnapshots(current => { const next = current.slice(); next[event.worker.id] = event.worker; return next.filter(Boolean) })
+      if (event.kind === 'worker-result') setLogs(prev => [...prev.slice(-399), { id: crypto.randomUUID(), time: new Date().toLocaleTimeString(), level: event.outcome === 'success' ? 'success' : 'error', message: `Worker ${event.workerId + 1} job ${event.jobId.slice(0, 6)}: ${event.outcome}${event.error ? ` — ${event.error}` : ''} (${event.durationMs}ms)` }])
       if (event.kind === 'analytics') { receivedAnalyticsEvent = true; setAnalytics(event.snapshot) }
     })
     window.addEventListener('resize', updateBounds)
@@ -268,11 +274,168 @@ function App() {
     if (config.selectedProxyProfileId === id) update('selectedProxyProfileId', 'manual')
   }
 
+  const loadExitNodes = async () => {
+    try {
+      const res = await window.desktop.invoke('vpn:list-exit-nodes')
+      if (res.success) {
+        const nodes: ExitNode[] = res.nodes
+        setExitNodeStatuses(current => {
+          const next: Record<string, { state: 'unchecked' | 'checking' | 'working' | 'failed'; message: string; latencyMs?: number; ip?: string; checkedAt?: string }> = { ...current }
+          for (const node of nodes) {
+            if (!next[node.id]) next[node.id] = { state: 'unchecked', message: 'Not checked this session' }
+            else { next[node.id].ip = node.ip ?? next[node.id].ip; next[node.id].latencyMs = node.latencyMs ?? next[node.id].latencyMs }
+          }
+          return next
+        })
+      }
+    } catch { /* silent */ }
+  }
+
+  const addExitNode = async () => {
+    const { name, country, city, host, port, protocol, username, password } = exitNodeInput
+    if (!name || !country || !host || !port) { setStatus('নোডের নাম, দেশ এবং হডস্ট required।'); return }
+    try {
+      const res = await window.desktop.invoke('vpn:add-exit-node', {
+        id: crypto.randomUUID(), name, country, city, host, port, protocol,
+        username: username || '', password: password || '', isHealthy: true
+      } as ExitNode)
+      if (res.success) {
+        setExitNodeInput({ name: '', country: '', city: '', host: '', port: 8080, protocol: 'http', username: '', password: '' })
+        setStatus(`এক্সিট নোড যোগ করা হয়েছে: ${name}`)
+        void loadExitNodes()
+        void checkEngineStatus()
+      } else {
+        setStatus(res.error || 'নোড যোগ করতে ব্যর্থ।')
+      }
+    } catch (error) {
+      setStatus(error instanceof Error ? error.message : 'নোড যোগ করতে ব্যর্থ।')
+    }
+  }
+
+  const removeExitNode = async (id: string) => {
+    try {
+      const res = await window.desktop.invoke('vpn:remove-exit-node', id)
+      if (res.success) {
+        setExitNodeStatuses(current => { const next = { ...current }; delete next[id]; return next })
+        setStatus('এক্সিট নোড অপসারিত হয়েছে।')
+        void loadExitNodes()
+        void checkEngineStatus()
+      } else {
+        setStatus(res.error || 'অপসারণে ব্যর্থ।')
+      }
+    } catch (error) {
+      setStatus(error instanceof Error ? error.message : 'অপসারণে ব্যর্থ।')
+    }
+  }
+
+  const selectExitNode = async (id: string | null) => {
+    try {
+      const res = await window.desktop.invoke('vpn:select-exit-node', id)
+      if (res.success) {
+        const node = id ? (engineStatus?.exitNodes ?? []).find(n => n.id === id) : null
+        setStatus(node ? `এক্সিট নোড সিলেক্ট করা হয়েছে: ${node.name} (${node.country})` : 'ডিরেক্ট মোডে সwitch করা হয়েছে।')
+        void checkEngineStatus()
+      } else {
+        setStatus(res.error || 'সিলেক্ট করতে ব্যর্থ।')
+      }
+    } catch (error) {
+      setStatus(error instanceof Error ? error.message : 'সিলেক্ট করতে ব্যর্থ।')
+    }
+  }
+
+  const testExitNode = async (id: string) => {
+    setExitNodeStatuses(current => ({ ...current, [id]: { state: 'checking', message: 'এক্সিট আইপি যাচাই করছে…' } }))
+    try {
+      const res = await window.desktop.invoke('vpn:test-exit-node', id)
+      setExitNodeStatuses(current => ({
+        ...current,
+        [id]: {
+          state: res.ok ? 'working' : 'failed',
+          message: res.ip ? `এক্সিট IP: ${res.ip}` : (res.message || 'যোগাযোগে ব্যর্থ।'),
+          latencyMs: res.latencyMs,
+          ip: res.ip,
+          checkedAt: new Date().toLocaleTimeString()
+        }
+      }))
+      setStatus(res.ok ? `এক্সিট নোড সক্রিয় — এক্সিট IP: ${res.ip}` : `এক্সিট নোড ব্যর্থ: ${res.message || 'অজানা'}`)
+      void loadExitNodes()
+    } catch (error) {
+      setExitNodeStatuses(current => ({ ...current, [id]: { state: 'failed', message: error instanceof Error ? error.message : 'টেস্ট ব্যর্থ।', checkedAt: new Date().toLocaleTimeString() } }))
+      setStatus('এক্সিট নোড টেস্টে ব্যর্থ।')
+    }
+  }
+
+  const checkAllExitNodes = async () => {
+    if (checkingAllExitNodes) return
+    setCheckingAllExitNodes(true)
+    try {
+      const nodes = engineStatus?.exitNodes ?? []
+      if (nodes.length === 0) { setStatus('কোন এক্সিট নোড নেই।'); return }
+      for (const node of nodes) {
+        setExitNodeStatuses(current => ({ ...current, [node.id]: { state: 'checking', message: 'চেক করছে…' } }))
+      }
+      const res = await window.desktop.invoke('vpn:health-check-all-exit-nodes')
+      if (res.ok) {
+        for (const r of res.results) {
+          setExitNodeStatuses(current => ({
+            ...current,
+            [r.id]: {
+              state: r.ok ? 'working' : 'failed',
+              message: r.ip ? `এক্সিট IP: ${r.ip}` : 'যোগাযোগে ব্যর্থ।',
+              latencyMs: r.latencyMs,
+              ip: r.ip,
+              checkedAt: new Date().toLocaleTimeString()
+            }
+          }))
+        }
+        setStatus(`${nodes.length} টি এক্সিট নোড চেক করা শেষ।`)
+      } else {
+        setStatus(res.message || 'সকল নোড চেক করতে ব্যর্থ।')
+      }
+    } catch (error) {
+      setStatus(error instanceof Error ? error.message : 'সকল নোড চেক করতে ব্যর্থ।')
+    } finally {
+      setCheckingAllExitNodes(false)
+    }
+  }
+
+  const importExitNodeList = async (event: ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0]
+    if (!file) return
+    try {
+      const text = await file.text()
+      const lines = text.replace(/^\uFEFF/, '').split(/\r?\n/).map(l => l.trim()).filter(l => l && !l.startsWith('#') && !l.startsWith('//'))
+      let added = 0
+      for (const line of lines) {
+        const fields = line.split(':')
+        const host = fields[0]?.trim()
+        const port = Number(fields[1])
+        const username = fields[2] ?? ''
+        const password = fields.slice(3).join(':')
+        if (!host || !Number.isInteger(port) || port < 1 || port > 65535) continue
+        try {
+          await window.desktop.invoke('vpn:add-exit-node', {
+            id: crypto.randomUUID(), name: `${host}:${port}`, country: '', city: '', host, port, protocol: 'http', username, password, isHealthy: true
+          } as ExitNode)
+          added++
+        } catch (_err) { /* skip */ }
+      }
+      setExitNodeImportMessage(`${lines.length} লাইন পড়া হয়েছে; ${added} টি নোড যোগ করা হয়েছে।`)
+      void loadExitNodes()
+      void checkEngineStatus()
+    } catch (error) {
+      setExitNodeImportMessage(error instanceof Error ? error.message : 'নোড লিস্ট পড়তে ব্যর্থ।')
+    } finally {
+      event.target.value = ''
+    }
+  }
+
   const checkEngineStatus = useCallback(async () => {
     try {
       const status = await window.desktop.invoke('internal:bridge-status')
       setEngineActive(status.active)
-      setEngineStatus(status)
+      setEngineStatus(status as { active?: boolean; host?: string; port?: number; upstreamLabel?: string | null; requireUpstream?: boolean; stats?: { connections: number; activeTunnels: number; bytesIn: number; bytesOut: number; blocked?: number }; exitNodes?: ExitNode[]; currentExitNode?: ExitNode | null })
+      void loadExitNodes()
       return status
     } catch {
       setEngineStatus(null)
@@ -378,6 +541,85 @@ function App() {
                 </div>
               </div>
 
+              <div style={{background: 'rgba(255,255,255,0.03)', border: '1px solid rgba(255,255,255,0.06)', borderRadius: '12px', padding: '20px'}}>
+                <h4 style={{margin: '0 0 12px', fontSize: '14px', display: 'flex', alignItems: 'center', gap: '8px'}}><Globe2 size={15}/> Free Exit Nodes (VPN-style multi-exit bridge)</h4>
+                <p style={{fontSize: '12px', color: 'var(--muted, #94a3b8)', margin: '0 0 12px', lineHeight: '1.4'}}>এক্সিট নোড হলো ফ্রি পাবলিক প্রোক্সি — ইউজার একটি দেশ বেছে নিলে ট্রাফিক ওই দেশের নোডে গিয়ে বের হবে। কোনো পেইড সার্ভার লাগবে না। নোড Lanka থেকে ইমপোর্ট করুন অথবা ম্যানুয়ালি যোগ করুন।</p>
+
+                <div style={{display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(200px, 1fr))', gap: '8px', marginBottom: '12px'}}>
+                  <div className="field"><label className="field-label" style={{fontSize: '12px'}}>নোডের নাম</label><input className="plain-input" style={{fontSize: '13px'}} value={exitNodeInput.name} onChange={e => setExitNodeInput(old => ({ ...old, name: e.target.value }))} placeholder="e.g. US Free 1"/></div>
+                  <div className="field"><label className="field-label" style={{fontSize: '12px'}}>দেশ</label><input className="plain-input" style={{fontSize: '13px'}} value={exitNodeInput.country} onChange={e => setExitNodeInput(old => ({ ...old, country: e.target.value }))} placeholder="e.g. United States"/></div>
+                  <div className="field"><label className="field-label" style={{fontSize: '12px'}}>শহর</label><input className="plain-input" style={{fontSize: '13px'}} value={exitNodeInput.city} onChange={e => setExitNodeInput(old => ({ ...old, city: e.target.value }))} placeholder="e.g. New York"/></div>
+                  <div className="field"><label className="field-label" style={{fontSize: '12px'}}>হোস্ট</label><input className="plain-input" style={{fontSize: '13px'}} value={exitNodeInput.host} onChange={e => setExitNodeInput(old => ({ ...old, host: e.target.value }))} placeholder="proxy.example.net"/></div>
+                  <div className="field"><label className="field-label" style={{fontSize: '12px'}}>পোর্ট</label><input className="plain-input" type="number" style={{fontSize: '13px'}} value={exitNodeInput.port} onChange={e => setExitNodeInput(old => ({ ...old, port: Number(e.target.value) || 8080 }))} placeholder="8080"/></div>
+                  <div className="field"><label className="field-label" style={{fontSize: '12px'}}>প্রোটোকল</label><select className="plain-input" style={{fontSize: '13px'}} value={exitNodeInput.protocol} onChange={e => setExitNodeInput(old => ({ ...old, protocol: e.target.value as 'http' | 'https' | 'socks5' }))}><option value="http">HTTP</option><option value="https">HTTPS</option><option value="socks5">SOCKS5</option></select></div>
+                  <div className="field"><label className="field-label" style={{fontSize: '12px'}}>ইউজারনেম</label><input className="plain-input" style={{fontSize: '13px'}} value={exitNodeInput.username} onChange={e => setExitNodeInput(old => ({ ...old, username: e.target.value }))} placeholder="optional"/></div>
+                  <div className="field"><label className="field-label" style={{fontSize: '12px'}}>পাসওয়ার্ড</label><input className="plain-input" type="password" style={{fontSize: '13px'}} value={exitNodeInput.password} onChange={e => setExitNodeInput(old => ({ ...old, password: e.target.value }))} placeholder="optional"/></div>
+                </div>
+                <div style={{display: 'flex', gap: '8px', marginBottom: '12px'}}>
+                  <button className="secondary-button" onClick={addExitNode} disabled={engineLoading}><Plus size={14}/> এক্সিট নোড যোগ করুন</button>
+                  <input ref={exitNodeFileRef} className="hidden-file-input" type="file" accept=".txt,text/plain" onChange={event => void importExitNodeList(event)}/>
+                  <button className="secondary-button" onClick={() => exitNodeFileRef.current?.click()} disabled={engineLoading}><Upload size={14}/> টেক্স্ট ফাইল ইমপোর্ট</button>
+                  {exitNodeImportMessage && <span style={{fontSize: '12px', color: '#10b981', marginLeft: '8px'}}>{exitNodeImportMessage}</span>}
+                </div>
+
+                <div style={{display: 'flex', gap: '8px', alignItems: 'center', marginBottom: '12px'}}>
+                  <button className="secondary-button" onClick={checkAllExitNodes} disabled={checkingAllExitNodes || !engineStatus?.exitNodes?.length}><RefreshCw size={13}/> {checkingAllExitNodes ? 'সকল চেক করছে…' : `সকল এক্সিট নোড চেক করুন (${engineStatus?.exitNodes?.length ?? 0})`}</button>
+                  <span style={{fontSize: '12px', color: 'var(--muted, #94a3b8)'}}>প্রতিটি নোডে api.ipify.org-এ রিকুয়েস্ট পাঠিয়ে এক্সিট IP ও ল্যাটেন্সি যাচাই করা হবে।</span>
+                </div>
+
+                {engineStatus?.exitNodes?.length ? (
+                  <div style={{overflowX: 'auto'}}>
+                    <table style={{width: '100%', borderCollapse: 'collapse', fontSize: '13px'}}>
+                      <thead>
+                        <tr style={{textAlign: 'left', borderBottom: '1px solid rgba(255,255,255,0.06)'}}>
+                          <th style={{padding: '8px', color: 'var(--muted, #94a3b8)'}}>নোড</th>
+                          <th style={{padding: '8px', color: 'var(--muted, #94a3b8)', textAlign: 'center'}}>দেশ</th>
+                          <th style={{padding: '8px', color: 'var(--muted, #94a3b8)', textAlign: 'center'}}>হোস্ট : পোর্ট</th>
+                          <th style={{padding: '8px', color: 'var(--muted, #94a3b8)', textAlign: 'center'}}>স্থিতি</th>
+                          <th style={{padding: '8px', color: 'var(--muted, #94a3b8)', textAlign: 'center'}}>ল্যাটেন্সি</th>
+                          <th style={{padding: '8px', color: 'var(--muted, #94a3b8)', textAlign: 'center'}}>এক্সিট IP</th>
+                          <th style={{padding: '8px', color: 'var(--muted, #94a3b8)', textAlign: 'center'}}>কন্ট্রোল</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {engineStatus.exitNodes.map(node => {
+                          const status = exitNodeStatuses[node.id] ?? { state: 'unchecked' as const, message: 'Not checked this session' }
+                          const isCurrent = engineStatus.currentExitNode?.id === node.id
+                          return (
+                            <tr key={node.id} style={{borderBottom: '1px solid rgba(255,255,255,0.04)'}}>
+                              <td style={{padding: '8px'}}><b>{node.name}</b><br/><small style={{color: 'var(--muted, #94a3b8)'}}>{node.country} · {node.city}</small></td>
+                              <td style={{padding: '8px', textAlign: 'center'}}><span style={{fontSize: '11px', padding: '2px 6px', borderRadius: '4px', background: 'rgba(255,255,255,0.05)'}}>{node.country}</span></td>
+                              <td style={{padding: '8px', textAlign: 'center', fontFamily: 'monospace'}}>{node.host}:{node.port}</td>
+                              <td style={{padding: '8px', textAlign: 'center'}}>
+                                <span style={{display: 'inline-flex', alignItems: 'center', gap: '6px'}}>
+                                  {status.state === 'checking' ? <RefreshCw size={11}/> : status.state === 'working' ? <Check size={11} style={{color: '#10b981'}}/> : status.state === 'failed' ? <X size={11} style={{color: '#ef4444'}}/> : <Activity size={11}/>}
+                                  <span style={{fontSize: '11px', color: status.state === 'working' ? '#10b981' : status.state === 'failed' ? '#ef4444' : 'var(--muted, #94a3b8)'}}>{status.state === 'checking' ? 'চেক করছে…' : status.state === 'working' ? 'সক্রিয়' : status.state === 'failed' ? 'ব্যর্থ' : 'অযাচাইকৃত'}</span>
+                                </span>
+                              </td>
+                              <td style={{padding: '8px', textAlign: 'center'}}>{status.latencyMs != null ? `${status.latencyMs} ms` : '—'}</td>
+                              <td style={{padding: '8px', textAlign: 'center', fontFamily: 'monospace', fontSize: '11px'}}>{status.ip || '—'}</td>
+                              <td style={{padding: '8px', textAlign: 'center'}}>
+                                <div style={{display: 'flex', gap: '4px', justifyContent: 'center'}}>
+                                  <button className="icon-button" title={isCurrent ? 'এটিই বর্তমান এক্সিট নোড' : `এটিকে বর্তমান এক্সিট নোড হিসেবে সেট করুন: ${node.name}`} onClick={() => void selectExitNode(isCurrent ? null : node.id)} disabled={checkingAllExitNodes} style={{padding: '4px'}}>
+                                    {isCurrent ? <Check size={12} style={{color: '#10b981'}}/> : <Play size={12}/>}
+                                  </button>
+                                  <button className="icon-button" title={`নোডটি টেস্ট করুন: ${node.name}`} onClick={() => void testExitNode(node.id)} disabled={checkingAllExitNodes} style={{padding: '4px'}}><Activity size={12}/></button>
+                                  <button className="icon-button" title={`নোডটি অপসারিত করুন: ${node.name}`} onClick={() => void removeExitNode(node.id)} style={{padding: '4px', color: '#ef4444'}}><Trash2 size={12}/></button>
+                                </div>
+                              </td>
+                            </tr>
+                          )
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                ) : (
+                  <p style={{fontSize: '12px', color: 'var(--muted, #94a3b8)', textAlign: 'center', padding: '20px 0'}}>কোন এক্সিট নোড যোগ করা নেই। উপরে একটি নোড যোগ করুন অথবা টেক্সট ফাইল ইমপোর্ট করুন।</p>
+                )}
+
+                <p style={{fontSize: '11px', color: 'var(--muted, #94a3b8)', marginTop: '10px', fontStyle: 'italic'}}>ব্রিজ স্টার্ট হলে সিলেক্ট করা এক্সিট নোডই আপস্ট্রিম হিসেবে ব্যবহার হবে। ব্রিজ স্টপ করলে ডিরেক্ট কানেকশনে ফিরে যাবে।</p>
+              </div>
+
               <div style={{background: 'rgba(255,255,255,0.03)', border: '1px solid rgba(255,255,255,0.06)', borderRadius: '12px', padding: '20px', display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: '16px'}}>
                 <div>
                   <span style={{fontSize: '12px', color: 'var(--muted, #94a3b8)'}}>Total Connections</span>
@@ -431,7 +673,7 @@ function App() {
               <div className="field-row"><div className="field flex-1"><label className="field-label" htmlFor="target">Target button text</label><div className="input-wrap"><Search size={15}/><input id="target" value={config.targetText} onChange={e => update('targetText', e.target.value)} placeholder="e.g. Download"/></div></div><div className="field wait-field"><label className="field-label" htmlFor="wait">Wait before check</label><div className="input-wrap"><Clock3 size={15}/><input id="wait" type="number" min="0" value={config.waitSeconds} onChange={e => update('waitSeconds', Math.max(0, Number(e.target.value)))}/><span className="unit">sec</span></div></div></div>
               <div className="field-row target-advanced"><div className="field flex-1"><label className="field-label" htmlFor="selector">CSS selector <span className="optional">Optional</span></label><input id="selector" className="plain-input" value={config.selector} onChange={e => update('selector', e.target.value)} placeholder="button[data-testid='download']"/></div><div className="field mini-field"><label className="field-label" htmlFor="cycles">Cycles</label><div className="input-wrap"><RefreshCw size={15}/><input id="cycles" type="number" min="1" value={config.cycles} onChange={e => update('cycles', Math.max(1, Number(e.target.value)))}/></div></div><div className="field mini-field"><label className="field-label" htmlFor="retries">Retries</label><div className="input-wrap"><RefreshCw size={15}/><input id="retries" type="number" min="0" value={config.retries} onChange={e => update('retries', Math.max(0, Number(e.target.value)))}/></div></div><div className="field mini-field"><label className="field-label" htmlFor="workers">Workers</label><div className="input-wrap"><Layers3 size={15}/><input id="workers" type="number" min="1" value={config.workers} onChange={e => update('workers', Math.max(1, Number(e.target.value)))}/></div></div></div>
               <div className="tabs"><button className={tab === 'workflow' ? 'tab active' : 'tab'} onClick={() => setTab('workflow')}>Workflow</button><button className={tab === 'advanced' ? 'tab active' : 'tab'} onClick={() => setTab('advanced')}>Advanced checks</button><button className={tab === 'proxy' ? 'tab active' : 'tab'} onClick={() => setTab('proxy')}>Proxy</button></div>
-              {tab === 'advanced' && <div className="tab-panel"><div className="field"><label className="field-label" htmlFor="extra-urls">Additional URLs <span className="optional">One per line</span></label><textarea id="extra-urls" className="plain-input url-list" value={config.urls.join('\n')} onChange={e => update('urls', e.target.value.split(/\r?\n/).map(value => value.trim()).filter(Boolean))} placeholder="https://example.com/page-a\nhttps://example.com/page-b"/></div><div className="field-row"><div className="field flex-1"><label className="field-label" htmlFor="expect-text">Expected page text</label><input id="expect-text" className="plain-input" value={config.expectedText} onChange={e => update('expectedText', e.target.value)} placeholder="Text to confirm after click"/></div><div className="field flex-1"><label className="field-label" htmlFor="expect-url">Expected URL contains</label><input id="expect-url" className="plain-input" value={config.expectedUrl} onChange={e => update('expectedUrl', e.target.value)} placeholder="/download/"/></div></div><label className="check-row"><input type="checkbox" checked={config.scrollQa} onChange={e => update('scrollQa', e.target.checked)}/><span className="check-custom"><Check size={12}/></span><span><b>Viewport and scroll check</b><small>Record viewport size and page height</small></span></label><label className="check-row"><input type="checkbox" checked={config.fullPageScroll} onChange={e => update('fullPageScroll', e.target.checked)}/><span className="check-custom"><Check size={12}/></span><span><b>Full-page scroll sweep</b><small>Scroll down to the page end, then return to the top</small></span></label></div>}
+              {tab === 'advanced' && <div className="tab-panel"><div className="field"><label className="field-label" htmlFor="extra-urls">Additional URLs <span className="optional">One per line</span></label><textarea id="extra-urls" className="plain-input url-list" value={config.urls.join('\n')} onChange={e => update('urls', e.target.value.split(/\r?\n/).map(value => value.trim()).filter(Boolean))} placeholder="https://example.com/page-a\nhttps://example.com/page-b"/></div><div className="field-row"><div className="field flex-1"><label className="field-label" htmlFor="expect-text">Expected page text</label><input id="expect-text" className="plain-input" value={config.expectedText} onChange={e => update('expectedText', e.target.value)} placeholder="Text to confirm after click"/></div><div className="field flex-1"><label className="field-label" htmlFor="expect-url">Expected URL contains</label><input id="expect-url" className="plain-input" value={config.expectedUrl} onChange={e => update('expectedUrl', e.target.value)} placeholder="/download/"/></div></div><label className="check-row"><input type="checkbox" checked={config.scrollQa} onChange={e => update('scrollQa', e.target.checked)}/><span className="check-custom"><Check size={12}/></span><span><b>Viewport and scroll check</b><small>Record viewport size and page height</small></span></label><label className="check-row"><input type="checkbox" checked={config.fullPageScroll} onChange={e => update('fullPageScroll', e.target.checked)}/><span className="check-custom"><Check size={12}/></span><span><b>Full-page scroll sweep</b><small>Scroll down to the page end, then return to the top</small></span></label><label className="toggle-row"><span><b>Random exploration mode</b><small>Worker randomly scrolls and clicks for exploration seconds.</small></span><input type="checkbox" checked={config.exploreMode} onChange={e => update('exploreMode', e.target.checked)}/></label><div className="field-row"><div className="field flex-1"><label className="field-label" htmlFor="explore-seconds">Explore seconds</label><div className="input-wrap"><input id="explore-seconds" type="number" min="0" value={config.exploreSeconds} onChange={e => update('exploreSeconds', Math.max(0, Number(e.target.value)))}/><span className="unit">sec</span></div></div><div className="field flex-1"><label className="field-label" htmlFor="scroll-chance">Scroll chance %</label><div className="input-wrap"><input id="scroll-chance" type="number" min="0" max="100" value={config.scrollChance} onChange={e => update('scrollChance', Math.max(0, Math.min(100, Number(e.target.value))))}/><span className="unit">%</span></div></div></div><div className="field-row"><div className="field flex-1"><label className="field-label" htmlFor="click-chance">Click chance %</label><div className="input-wrap"><input id="click-chance" type="number" min="0" max="100" value={config.clickChance} onChange={e => update('clickChance', Math.max(0, Math.min(100, Number(e.target.value))))}/><span className="unit">%</span></div></div></div><div className="field"><label className="field-label" htmlFor="rate-limit">Per-domain rate limit <span className="optional">Optional</span></label><div className="input-wrap"><input id="rate-limit" type="number" min="0" value={config.rateLimitMs} onChange={e => update('rateLimitMs', Math.max(0, Number(e.target.value)))}/><span className="unit">ms</span></div><small>Minimum gap between two page loads to the same domain. 0 = no delay.</small></div><div className="field-row"><div className="field flex-1"><label className="field-label" htmlFor="max-queue-depth">Max queue depth</label><div className="input-wrap"><input id="max-queue-depth" type="number" min="1" value={config.maxQueueDepth} onChange={e => update('maxQueueDepth', Math.max(1, Number(e.target.value)))}/></div></div><div className="field flex-1"><label className="field-label" htmlFor="session-reuse-label">Session reuse</label><label className="toggle-row" style={{margin:0}}><span><b>Reuse worker sessions across runs</b><small>Reduces memory churn; session is wiped before every job.</small></span><input type="checkbox" checked={config.sessionReuse} onChange={e => update('sessionReuse', e.target.checked)}/></label></div></div><label className="toggle-row"><span><b>Sticky proxy per worker</b><small>Assigns one proxy to each worker for stateful flows instead of rotating per page.</small></span><input type="checkbox" checked={config.stickyProxy} onChange={e => update('stickyProxy', e.target.checked)}/></label><label className="toggle-row"><span><b>Capture screenshot on failure</b><small>Saves a page screenshot when a check fails (saved locally).</small></span><input type="checkbox" checked={config.captureScreenshot} onChange={e => update('captureScreenshot', e.target.checked)}/></label></div>}
               {tab === 'proxy' && <div className="tab-panel proxy-panel">
                 <div className="proxy-import-row">
                   <div className="field flex-1"><label className="field-label" htmlFor="proxy-profile">Proxy profile</label><select id="proxy-profile" value={config.selectedProxyProfileId} onChange={e => selectProxyProfile(e.target.value)}><option value="manual">Manual settings</option>{config.proxyProfiles.map(profile => <option key={profile.id} value={profile.id}>{profile.name}</option>)}</select></div>

@@ -2,36 +2,69 @@ import { app, BrowserWindow, ipcMain, safeStorage, session, WebContentsView } fr
 import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { availableParallelism, totalmem } from 'node:os'
+import { isIP } from 'node:net'
 import { z } from 'zod'
 import { ProxyBridge } from './proxy-gateway'
-import type { AnalyticsDay, AnalyticsSnapshot, LogEntry, ProxyConfig, ProxyProfile, RunConfig, RunEvent, WorkerSnapshot } from '../shared/types'
+import type { AnalyticsDay, AnalyticsSnapshot, ExitNode, LogEntry, ProxyConfig, ProxyProfile, RunConfig, RunEvent, WorkerSnapshot, WorkerJob, WorkerResult, WorkerHealth, WorkerJobOutcome } from '../shared/types'
+
+// Keep WebRTC from opening non-proxied UDP paths (STUN/ICE), which would otherwise reveal
+// the real public IP even while the worker session is configured to use a proxy.
+app.commandLine.appendSwitch('force-webrtc-ip-handling-policy', 'disable_non_proxied_udp')
+app.commandLine.appendSwitch('dns-prefetch-disable')
 
 let win: BrowserWindow | null = null
 let bridge: ProxyBridge | null = null
 let pendingUpstream: any = null
-let pendingRequireUpstream = false
+let pendingRequireUpstream = true
 const browsers = new Map<number, WebContentsView>()
+const workerSessions = new Map<number, Electron.Session>()
+let activeRun: Promise<void> | null = null
+let isRunning = false
 let runToken = 0
 let paused = false
 let pauseWaiters: (() => void)[] = []
 let activeWorkerCount = 0
+// --- Advanced worker engine infrastructure ---
+// Session reuse pool: workerId -> Electron.Session (reused across runs when sessionReuse is on)
+const sessionReusePool = new Map<number, Electron.Session>()
+// Domain rate limiter: domain -> last request timestamp (ms)
+const domainLastRequest = new Map<string, number>()
+// Job queue: FIFO array of WorkerJob
+const jobQueue: WorkerJob[] = []
+let queueClosed = false
+// Retry queue: jobs scheduled to be re-queued after a backoff delay
+const retryQueue: Array<{ job: WorkerJob; runAt: number }> = []
+// Dead letter queue: jobs that exhausted all retries
+const deadLetterQueue: WorkerJob[] = []
+// Worker health tracker: workerId -> WorkerHealth
+const workerHealth = new Map<number, WorkerHealth>()
+// Active job leases: jobId -> { workerId, startedAt, token }
+const activeLeases = new Map<string, { workerId: number; startedAt: number; token: number }>()
+// VISIBILITY_TIMEOUT: if a job doesn't report progress within this ms, it is re-queued
+const VISIBILITY_TIMEOUT_MS = 60000
 let analyticsDays: Record<string, Omit<AnalyticsDay, 'date'>> = {}
 let analyticsLoad: Promise<void> | undefined
 let analyticsWriteQueue: Promise<void> = Promise.resolve()
 let analyticsFlushTimer: ReturnType<typeof setTimeout> | undefined
 const proxySchema = z.object({ enabled: z.boolean(), protocol: z.enum(['http', 'https', 'socks5']), host: z.string().max(253), port: z.number().int().min(1).max(65535), username: z.string().max(256), password: z.string().max(512) })
 const proxyProfileSchema = z.object({ id: z.string().max(128), name: z.string().max(256), proxy: proxySchema })
-const configSchema = z.object({ url: z.string().url().max(2048), urls: z.array(z.string().url().max(2048)), targetText: z.string().max(500), selector: z.string().max(500), waitSeconds: z.number().min(0).max(3600), cycles: z.number().int().min(1).max(Number.MAX_SAFE_INTEGER), retries: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER), workers: z.number().int().min(1).max(Number.MAX_SAFE_INTEGER), expectedText: z.string().max(1000), expectedUrl: z.string().max(2048), scrollQa: z.boolean(), fullPageScroll: z.boolean(), proxyAssignment: z.enum(['rotate', 'shared', 'per-worker']).transform(value => value === 'per-worker' ? 'rotate' as const : value), proxy: proxySchema, proxyProfiles: z.array(proxyProfileSchema), selectedProxyProfileId: z.string().max(128) })
+const configSchema = z.object({ url: z.string().url().max(2048), urls: z.array(z.string().url().max(2048)), targetText: z.string().max(500), selector: z.string().max(500), waitSeconds: z.number().min(0).max(3600), cycles: z.number().int().min(1).max(Number.MAX_SAFE_INTEGER), retries: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER), workers: z.number().int().min(1).max(Number.MAX_SAFE_INTEGER), expectedText: z.string().max(1000), expectedUrl: z.string().max(2048), scrollQa: z.boolean(), fullPageScroll: z.boolean(), proxyAssignment: z.enum(['rotate', 'shared', 'per-worker']).transform(value => value === 'per-worker' ? 'rotate' as const : value), proxy: proxySchema, proxyProfiles: z.array(proxyProfileSchema), selectedProxyProfileId: z.string().max(128), rateLimitMs: z.number().min(0).max(60000).default(0), maxQueueDepth: z.number().int().min(1).max(100000).default(1000), sessionReuse: z.boolean().default(false), stickyProxy: z.boolean().default(false), captureScreenshot: z.boolean().default(false), exploreMode: z.boolean().default(false), exploreSeconds: z.number().min(0).max(300).default(10), scrollChance: z.number().min(0).max(100).default(70), clickChance: z.number().min(0).max(100).default(70), vpnExitNodeId: z.string().nullable().default(null) })
 const boundsSchema = z.array(z.object({ worker: z.number().int().min(0), x: z.number(), y: z.number(), width: z.number(), height: z.number(), visible: z.boolean() }))
 const siteTrafficDaySchema = z.object({ pageViews: z.number().int().nonnegative().default(0), requests: z.number().int().nonnegative().default(0), responseBytes: z.number().int().nonnegative().default(0) })
 const analyticsDaySchema = z.object({ pageViews: z.number().int().nonnegative().default(0), checks: z.number().int().nonnegative().default(0), passed: z.number().int().nonnegative().default(0), failed: z.number().int().nonnegative().default(0), requests: z.number().int().nonnegative().default(0), responseBytes: z.number().int().nonnegative().default(0), sites: z.record(z.string(), siteTrafficDaySchema).default({}) })
 const analyticsStoreSchema = z.object({ days: z.record(z.string(), analyticsDaySchema) })
 
-const userAgents = [
-  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-  "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36",
-  "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-];
+// Keep the User-Agent consistent with the real platform and Chromium major version, so HTTP headers and
+// navigator.userAgent agree within a page check (the old per-request random OS mix was detectable).
+function userAgentForPlatform() {
+  const major = (process.versions.chrome ?? '131').split('.')[0]
+  const platform = process.platform === 'darwin'
+    ? 'Macintosh; Intel Mac OS X 10_15_7'
+    : process.platform === 'linux'
+      ? 'X11; Linux x86_64'
+      : 'Windows NT 10.0; Win64; x64'
+  return `Mozilla/5.0 (${platform}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${major}.0.0.0 Safari/537.36`
+}
 
 function send(payload: RunEvent) { if (win && !win.isDestroyed()) win.webContents.send('run:event', payload) }
 function log(level: LogEntry['level'], message: string) { send({ kind: 'log', entry: { id: randomUUID(), time: new Date().toLocaleTimeString(), level, message } }) }
@@ -111,6 +144,35 @@ async function recordCheckResult(passed: boolean) {
 async function publishAnalytics() { await ensureAnalyticsLoaded(); send({ kind: 'analytics', snapshot: analyticsSnapshot() }) }
 function safeUrl(value: string) { const url = new URL(value); if (!['http:', 'https:'].includes(url.protocol)) throw new Error('Only HTTP and HTTPS page URLs are supported.'); if (url.username || url.password) throw new Error('URLs containing embedded credentials are not supported.'); return url.href }
 function assertAppSender(sender: Electron.WebContents) { if (sender !== win?.webContents) throw new Error('Unauthorized application request.') }
+function normalizeProxyHost(rawHost: string) {
+  const value = rawHost.trim()
+  if (!value) throw new Error('Enter a proxy host and port, or turn proxy support off.')
+  if (/\s/.test(value)) throw new Error('The proxy host cannot contain spaces.')
+  if (value.startsWith('[') && value.endsWith(']')) {
+    const inner = value.slice(1, -1)
+    if (isIP(inner) !== 6) throw new Error('The proxy host is not a valid IPv6 address.')
+    return `[${inner}]`
+  }
+  const ipVersion = isIP(value)
+  if (ipVersion === 4) return value
+  if (ipVersion === 6) return `[${value}]`
+  if (!/^[A-Za-z0-9_](?:[A-Za-z0-9_.-]*[A-Za-z0-9_])?$/.test(value) || value.includes('..')) throw new Error('Enter a valid proxy host name or IP address (without a scheme, path, or port).')
+  return value
+}
+function bridgeUpstreamLabel(upstream: ProxyConfig | null, requireUpstream: boolean) {
+  if (!upstream) return requireUpstream ? 'Blocked (no upstream proxy)' : 'Direct'
+  const bare = upstream.host.trim().replace(/^\[|\]$/g, '')
+  const host = bare.includes(':') ? `[${bare}]` : bare
+  return `${upstream.protocol.toUpperCase()} · ${host}:${upstream.port}`
+}
+function stopActiveRun() {
+  runToken++
+  paused = false
+  pauseWaiters.splice(0).forEach(resolve => resolve())
+  for (const view of browsers.values()) {
+    try { view.webContents.stop() } catch { /* view already closed */ }
+  }
+}
 function encryptSecret(value: string) {
   if (!value) return ''
   if (!safeStorage.isEncryptionAvailable()) {
@@ -127,6 +189,7 @@ function destroyView(view: WebContentsView) {
   if (!view.webContents.isDestroyed()) {
     const ses = view.webContents.session
     try {
+      ses.webRequest.onBeforeSendHeaders(null as any)
       ses.webRequest.onBeforeRequest(null as any)
       ses.webRequest.onCompleted(null as any)
       ses.webRequest.onErrorOccurred(null as any)
@@ -206,16 +269,12 @@ async function resetSession(ses: Electron.Session) {
 async function createBrowser(config: RunConfig, worker: number, url: string, proxy: ProxyConfig, ses: Electron.Session, onRequestError?: (requestUrl: string, error: string, resourceType: string, fromCache: boolean) => void) {
   if (!win) throw new Error('The application window is unavailable.')
   if (proxy.enabled) {
-    const host = proxy.host.trim()
-    if (!host || !proxy.port) throw new Error('Enter a proxy host and port, or turn proxy support off.')
+    const host = normalizeProxyHost(proxy.host)
+    if (!proxy.port) throw new Error('Enter a proxy host and port, or turn proxy support off.')
     const scheme = proxy.protocol === 'socks5' ? 'socks5' : proxy.protocol
     await ses.setProxy({ proxyRules: `${scheme}://${host}:${proxy.port}`, proxyBypassRules: '<-loopback>' })
   } else await ses.setProxy({ mode: 'direct' })
   const trafficFilter = { urls: ['http://*/*', 'https://*/*'] }
-  ses.webRequest.onBeforeSendHeaders(trafficFilter, (details, callback) => {
-    details.requestHeaders['User-Agent'] = userAgents[Math.floor(Math.random() * userAgents.length)];
-    callback({ cancel: false, requestHeaders: details.requestHeaders });
-  });
   ses.webRequest.onBeforeRequest(trafficFilter, (details, callback) => {
     void recordNetworkRequest(details.url, 0, 1)
     callback({})
@@ -227,6 +286,8 @@ async function createBrowser(config: RunConfig, worker: number, url: string, pro
   })
   ses.webRequest.onErrorOccurred(trafficFilter, details => onRequestError?.(details.url, details.error, details.resourceType, details.fromCache))
   const view = new WebContentsView({ webPreferences: { session: ses, contextIsolation: true, sandbox: true, nodeIntegration: false, javascript: true } })
+  // One consistent platform-matched User-Agent per page check, applied to both the HTTP header and navigator.userAgent.
+  view.webContents.setUserAgent(userAgentForPlatform())
   browsers.set(worker, view)
   if (proxy.enabled) {
     let suppliedProxyCredentials = false
@@ -346,7 +407,42 @@ function targetScript(selector: string, text: string) {
     const allNodes = findDeep(document);
     const protectedPattern = /\\b(pay|payment|purchase|checkout|subscribe|register|submit|confirm order|place order|donate|transfer)\\b/i; 
     const nodes = ${selector ? `Array.from(document.querySelectorAll(${JSON.stringify(selector)}))` : `allNodes.filter(el => ['BUTTON', 'A', 'INPUT'].includes(el.tagName) || el.getAttribute('role') === 'button')`}; 
-    const candidates = nodes.filter(el => { const s = getComputedStyle(el); const r = el.getBoundingClientRect(); return !el.disabled && s.visibility !== 'hidden' && s.display !== 'none' && r.width > 0 && r.height > 0 && (el.matches('[data-qa-safe="true"]') || el.matches('details > summary') || !protectedPattern.test([el.innerText, el.getAttribute('aria-label'), el.value].filter(Boolean).join(' '))) }); const found = candidates.find(el => !${JSON.stringify(text)} || (el.innerText || el.getAttribute('aria-label') || el.value || '').trim().toLowerCase().includes(${JSON.stringify(text)}.toLowerCase())); return found ? { found: true, label: (found.innerText || found.getAttribute('aria-label') || found.value || '').trim().slice(0, 200), safe: found.matches('[data-qa-safe="true"]') || found.matches('details > summary') } : { found: false, label: '' }; })()`
+    const candidates = nodes.filter(el => { const s = getComputedStyle(el); const r = el.getBoundingClientRect(); return !el.disabled && s.visibility !== 'hidden' && s.display !== 'none' && r.width > 0 && r.height > 0 && (el.matches('[data-qa-safe="true"]') || el.matches('details > summary') || !protectedPattern.test([el.innerText, el.getAttribute('aria-label'), el.value].filter(Boolean).join(' '))) }); const found = candidates.find(el => !${JSON.stringify(text)} || (el.innerText || el.getAttribute('aria-label') || el.value || '').trim().toLowerCase().includes(${JSON.stringify(text)}.toLowerCase())); return found ? { found: true, label: (found.innerText || el.getAttribute('aria-label') || el.value || '').trim().slice(0, 200), safe: found.matches('[data-qa-safe="true"]') || found.matches('details > summary') } : { found: false, label: '' }; })()`
+}
+
+function exploreScript(seconds: number, scrollChance: number, clickChance: number) {
+  return `(() => {
+    const end = Date.now() + ${seconds} * 1000;
+    const protectedPattern = /\\b(pay|payment|purchase|checkout|subscribe|register|submit|confirm order|place order|donate|transfer)\\b/i;
+    const getClickables = () => {
+      const nodes = Array.from(document.querySelectorAll('button, a, input[type=button], input[type=submit], [role="button"], details > summary'));
+      return nodes.filter(el => {
+        const s = getComputedStyle(el);
+        const r = el.getBoundingClientRect();
+        const label = (el.innerText || el.getAttribute('aria-label') || el.value || '').trim();
+        return !el.disabled && s.visibility !== 'hidden' && s.display !== 'none' && r.width > 0 && r.height > 0 && !protectedPattern.test(label);
+      });
+    };
+    const randomInt = (max: number) => Math.floor(Math.random() * max);
+    while (Date.now() < end) {
+      const roll = Math.random() * 100;
+      if (roll < ${scrollChance}) {
+        // Scroll only — no click in this cycle
+        window.scrollTo(0, randomInt(Math.max(1, document.documentElement.scrollHeight - window.innerHeight)));
+        await new Promise(r => setTimeout(r, 300));
+      } else {
+        // Click only — no scroll in this cycle
+        const clickables = getClickables();
+        if (clickables.length > 0) {
+          clickables[randomInt(clickables.length)].click();
+          await new Promise(r => setTimeout(r, 500));
+        }
+        await new Promise(r => setTimeout(r, 300));
+      }
+      await new Promise(r => setTimeout(r, 400));
+    }
+    return { explored: true };
+  })()`
 }
 
 async function run(config: RunConfig) {
@@ -357,19 +453,42 @@ async function run(config: RunConfig) {
   if (!Number.isSafeInteger(total)) { state('error', 'The URL and cycle combination is too large to represent safely.'); return }
   const hardwareWorkers = Math.max(1, Math.min(availableParallelism(), Math.floor(totalmem() / (512 * 1024 * 1024))))
   const concurrency = Math.max(1, Math.min(config.workers, hardwareWorkers, total))
-  // Every worker draws from one shared pool: check number N takes pool[N % pool size], and a retry takes the next
-  // proxy after the one that just failed. With 20 proxies and 10 workers all 20 proxies are used, not just 10.
   const proxyPool = buildProxyPool(config)
   const directProxy: ProxyConfig = { ...config.proxy, enabled: false }
   const proxyFor = (taskIndex: number, attempt: number): ProxyConfig => proxyPool.length ? proxyPool[(taskIndex + attempt) % proxyPool.length] : directProxy
   if (!config.proxy.enabled && config.proxyProfiles.length > 0) {
     log('warning', `The upstream proxy switch is OFF: all ${total} checks will connect directly from this computer's own IP, even though ${config.proxyProfiles.length} proxy profiles are saved. Turn on "Use an upstream proxy" to rotate through them.`)
   }
-  let nextTask = 0
-  let completed = 0
-  let passedCount = 0
+
+  // ---- Build job queue (one job per url x cycle) ----
+  const jobs: WorkerJob[] = []
+  let taskIndex = 0
+  for (const url of urls) {
+    const domain = new URL(url).host
+    for (let cycle = 1; cycle <= config.cycles; cycle++) {
+      jobs.push({
+        id: randomUUID(),
+        url,
+        domain,
+        cycle,
+        attempt: 0,
+        maxAttempts: config.retries + 1,
+        priority: 0,
+        createdAt: Date.now(),
+      })
+      taskIndex++
+    }
+  }
+  // Backpressure: refuse to start if the queue is already saturated from a previous run.
+  if (jobQueue.length + jobs.length > config.maxQueueDepth) {
+    state('error', `Queue is saturated (${jobQueue.length} pending). Wait for the current run to finish or raise maxQueueDepth.`)
+    return
+  }
+  jobQueue.push(...jobs)
+
+  // ---- Worker pool state ----
   const viewForWorker = new Map<number, WebContentsView>()
-  const sessionForWorker = new Map<number, Electron.Session>()
+  const sessionForWorker = config.sessionReuse ? sessionReusePool : new Map<number, Electron.Session>()
   const closeWorkerView = (workerId: number) => {
     const existing = viewForWorker.get(workerId)
     viewForWorker.delete(workerId)
@@ -383,126 +502,257 @@ async function run(config: RunConfig) {
   send({ kind: 'workers', count: concurrency })
   workerSnapshots.forEach((_, workerId) => publishWorker(workerId))
   await publishAnalytics()
-  log('info', `Queued ${total} page checks across ${urls.length} URL${urls.length === 1 ? '' : 's'}; using ${concurrency} resource-safe worker${concurrency === 1 ? '' : 's'}.`)
-  if (config.proxy.enabled) log('info', proxyPool.length > 1 ? `Using a shared pool of ${proxyPool.length} proxies across ${concurrency} worker${concurrency === 1 ? '' : 's'}; each page check takes the next proxy in the pool, and retries move on to another one.` : `Using one proxy (${describeProxy(proxyPool[0])}) for all ${concurrency} worker${concurrency === 1 ? '' : 's'}.`)
+  log('info', `Queued ${jobs.length} page checks across ${urls.length} URL${urls.length === 1 ? '' : 's'}; using ${concurrency} worker${concurrency === 1 ? '' : 's'} with bounded queue + backpressure.`)
+  if (config.proxy.enabled) log('info', proxyPool.length > 1 ? `Using a shared pool of ${proxyPool.length} proxies across ${concurrency} worker${concurrency === 1 ? '' : 's'}; each page check takes the next proxy in the pool.` : `Using one proxy (${describeProxy(proxyPool[0])}) for all ${concurrency} worker${concurrency === 1 ? '' : 's'}.`)
+
   const clickScript = `(() => { const s = ${JSON.stringify(config.selector)}; const t = ${JSON.stringify(config.targetText)}.toLowerCase(); const protectedPattern = /\\b(pay|payment|purchase|checkout|subscribe|register|submit|confirm order|place order|donate|transfer)\\b/i; const nodes = s ? Array.from(document.querySelectorAll(s)) : Array.from(document.querySelectorAll('button, a, input[type=button], input[type=submit], [role=button], details > summary')); const el = nodes.find(node => { const label = (node.innerText || node.getAttribute('aria-label') || node.value || '').trim(); const safe = node.matches('[data-qa-safe="true"]') || node.matches('details > summary'); return !node.disabled && (!t || label.toLowerCase().includes(t)) && (safe || !protectedPattern.test(label)); }); if (!el) return { clicked: false, reason: 'Target changed or became unsafe.' }; el.click(); return { clicked: true } })()`
-  try {
-    state('loading', 'Opening isolated browser sessions.')
-    const workers = Array.from({ length: concurrency }, async (_, workerId) => {
-      while (true) {
-        if (token !== runToken) throw new Error('Run stopped.')
-        const taskIndex = nextTask++
-        if (taskIndex >= total) {
-          liveWorkers.delete(workerId)
-          activeWorkerCount = liveWorkers.size
-          workerSnapshots[workerId].status = 'idle'
-          workerSnapshots[workerId].lastResult = workerSnapshots[workerId].completed ? 'Queue finished' : 'No tasks assigned'
-          publishWorker(workerId)
-          send({ kind: 'workers', count: activeWorkerCount })
-          void publishAnalytics()
-          return
-        }
-        const url = urls[Math.floor(taskIndex / config.cycles)]
-        const cycle = taskIndex % config.cycles + 1
-        workerSnapshots[workerId].status = 'loading'
-        workerSnapshots[workerId].url = new URL(url).host
-        workerSnapshots[workerId].lastError = ''
-        workerSnapshots[workerId].lastResult = `Loading cycle ${cycle}`
+
+  // ---- Domain rate limiter helper ----
+  const waitForDomainRate = async (domain: string) => {
+    if (!config.rateLimitMs) return
+    const now = Date.now()
+    const last = domainLastRequest.get(domain) ?? 0
+    const wait = Math.max(0, config.rateLimitMs - (now - last))
+    if (wait > 0) await new Promise(resolve => setTimeout(resolve, wait))
+    domainLastRequest.set(domain, Date.now())
+  }
+
+  // ---- Sticky proxy assignment per worker ----
+  const workerProxy = new Map<number, ProxyConfig>()
+  const proxyPoolIndex = { value: 0 }
+  const proxyForWorker = (workerId: number, attempt: number): ProxyConfig => {
+    if (config.stickyProxy) {
+      let p = workerProxy.get(workerId)
+      if (!p) {
+        p = proxyPool.length ? proxyPool[proxyPoolIndex.value++ % proxyPool.length] : directProxy
+        workerProxy.set(workerId, p)
+      }
+      return attempt > 0 ? proxyFor(taskIndexForWorker.get(workerId) ?? 0, attempt) : p
+    }
+    return proxyFor(taskIndexForWorker.get(workerId) ?? 0, attempt)
+  }
+  const taskIndexForWorker = new Map<number, number>()
+
+  // ---- Execute a single job inside a worker ----
+  const executeJob = async (view: WebContentsView, workerId: number, job: WorkerJob, onRequestError: (requestUrl: string, errorCode: string, resourceType: string, fromCache: boolean) => void): Promise<{ outcome: WorkerJobOutcome; checkPassed: boolean; error?: string; durationMs: number; proxyUsed?: string }> => {
+    const startedAt = Date.now()
+    activeLeases.set(job.id, { workerId, startedAt, token })
+    try {
+      await waitForDomainRate(job.domain)
+      await waitWhilePaused(token)
+      const attemptProxy = proxyForWorker(workerId, job.attempt)
+      workerSnapshots[workerId].proxy = describeProxy(attemptProxy)
+      publishWorker(workerId)
+      log('info', `Worker ${workerId + 1}: job ${job.id.slice(0, 6)} (cycle ${job.cycle}) via ${describeProxy(attemptProxy)}.`)
+
+      workerSnapshots[workerId].lastLoadMs = Date.now() - startedAt
+      await recordPageView(job.url)
+      workerSnapshots[workerId].status = 'waiting'
+      workerSnapshots[workerId].lastResult = 'Page loaded; waiting before checks'
+      publishWorker(workerId)
+      log('success', `Worker ${workerId + 1} opened ${job.domain}.`)
+      state('waiting', `Worker ${workerId + 1}: waiting ${config.waitSeconds}s before checks.`)
+      await sleep(config.waitSeconds * 1000, token)
+      await waitWhilePaused(token)
+      const ready = await pageEval<string>(view, `document.readyState`)
+      log('info', `Worker ${workerId + 1}: document state ${ready}.`)
+      if (config.scrollQa) {
+        const qa = await pageEval<{ width: number; height: number; scrollHeight: number }>(view, `(() => { const before = window.scrollY; window.scrollTo(0, Math.min(300, document.documentElement.scrollHeight)); const result = { width: innerWidth, height: innerHeight, scrollHeight: document.documentElement.scrollHeight }; window.scrollTo(0, before); return result })()`)
+        log('success', `Worker ${workerId + 1}: viewport ${qa.width} × ${qa.height}; document height ${qa.scrollHeight}px.`)
+      }
+      if (config.fullPageScroll) {
+        log('info', `Worker ${workerId + 1}: scrolling from the top to the page end and back.`)
+        const sweep = await scrollPageToEndAndBack(view, token)
+        log(sweep.reachedBottom && sweep.returnedToTop ? 'success' : 'warning', `Worker ${workerId + 1}: full-page scroll sweep at ${sweep.height}px (${sweep.downSteps} down, ${sweep.upSteps} up); ${sweep.returnedToTop ? 'returned to the top' : 'could not return to the top'}.`)
+      }
+      // Random exploration phase: scroll and click randomly for exploreSeconds
+      if (config.exploreMode && config.exploreSeconds > 0) {
+        workerSnapshots[workerId].status = 'checking'
+        workerSnapshots[workerId].lastResult = 'Exploring page randomly'
         publishWorker(workerId)
-        send({ kind: 'progress', current: completed + 1, total, url })
-        let succeeded = false
-        let checkPassed = false
-        for (let attempt = 0; attempt <= config.retries; attempt++) {
-          await waitWhilePaused(token)
-          let actionAttempted = false
-          const loadStartedAt = Date.now()
-          try {
-            const attemptProxy = proxyFor(taskIndex, attempt)
-            workerSnapshots[workerId].proxy = describeProxy(attemptProxy)
-            publishWorker(workerId)
-            log('info', `Worker ${workerId + 1}: check ${taskIndex + 1}/${total}${attempt ? ` (retry ${attempt})` : ''} via ${describeProxy(attemptProxy)}.`)
-            const onRequestError = (requestUrl: string, errorCode: string, resourceType: string, fromCache: boolean) => {
-              workerSnapshots[workerId].failedRequests++
-              let host = 'Web resource'
-              try { host = new URL(requestUrl).host } catch { /* Keep the generic resource label. */ }
-              workerSnapshots[workerId].lastError = `${resourceType} ${host}: ${errorCode}${fromCache ? ' (cache)' : ''}`
-              publishWorker(workerId)
+        state('searching', `Worker ${workerId + 1}: exploring page randomly for ${config.exploreSeconds}s.`)
+        const exploreResult = await pageEval<{ explored: boolean }>(view, exploreScript(config.exploreSeconds, config.scrollChance, config.clickChance))
+        log('success', `Worker ${workerId + 1}: random exploration completed for ${config.exploreSeconds}s.`)
+      }
+      workerSnapshots[workerId].status = 'checking'
+      workerSnapshots[workerId].lastResult = 'Inspecting page and target'
+      publishWorker(workerId)
+      state('searching', `Worker ${workerId + 1}: looking for the configured target.`)
+      const target = await pageEval<{ found: boolean; label: string; safe: boolean }>(view, targetScript(config.selector, config.targetText))
+      if (!target.found) throw new Error('No matching safe target was found.')
+      log('success', `Worker ${workerId + 1} found target: ${target.label || '(unlabeled control)'}`)
+      await waitWhilePaused(token)
+      state('clicking', `Worker ${workerId + 1}: clicking the matched target.`)
+      const clickResult = await pageEval<{ clicked: boolean; reason?: string }>(view, clickScript)
+      if (!clickResult.clicked) throw new Error(clickResult.reason ?? 'Click skipped.')
+      state('verifying', `Worker ${workerId + 1}: checking the page after interaction.`)
+      await new Promise(resolve => setTimeout(resolve, 600))
+      const result = await pageEval<{ url: string; text: string }>(view, `({ url: location.href, text: document.body?.innerText?.slice(0, 20000) || '' })`)
+      const urlOk = !config.expectedUrl || result.url.includes(config.expectedUrl)
+      const textOk = !config.expectedText || result.text.toLowerCase().includes(config.expectedText.toLowerCase())
+      const checkPassed = urlOk && textOk
+      if (!urlOk || !textOk) {
+        log('warning', `Worker ${workerId + 1}: verification did not match at ${result.url}`)
+        return { outcome: 'verification_failed', checkPassed: false, error: 'Verification did not match expected text/url.', durationMs: Date.now() - startedAt }
+      }
+      log('success', `Worker ${workerId + 1}: verification passed at ${result.url}`)
+      return { outcome: 'success', checkPassed: true, durationMs: Date.now() - startedAt }
+    } catch (error) {
+      if (token !== runToken) throw new Error('Run stopped.')
+      const message = describeWorkerError(error, config.proxy.enabled)
+      let outcome: WorkerJobOutcome = 'browser_crash'
+      if (/timeout|timed out|-101/i.test(message)) outcome = 'timeout'
+      else if (/ERR_TUNNEL_CONNECTION_FAILED|ERR_PROXY_CONNECTION_FAILED|ERR_PROXY_AUTH_REQUESTED|-111|-130|-127/i.test(message)) outcome = 'launch_error'
+      else if (/No matching safe target|verification/i.test(message)) outcome = 'verification_failed'
+      workerSnapshots[workerId].lastError = message
+      publishWorker(workerId)
+      return { outcome, checkPassed: false, error: message, durationMs: Date.now() - startedAt }
+    } finally {
+      activeLeases.delete(job.id)
+    }
+  }
+
+  // ---- Publish a structured worker result ----
+  const publishResult = (workerId: number, job: WorkerJob, result: { outcome: WorkerJobOutcome; checkPassed: boolean; error?: string; durationMs: number; proxyUsed?: string }) => {
+    const health = workerHealth.get(workerId) ?? { workerId, jobsProcessed: 0, jobsFailed: 0, lastError: undefined, avgDurationMs: 0, isHealthy: true, lastHeartbeat: Date.now() }
+    health.jobsProcessed++
+    health.lastHeartbeat = Date.now()
+    if (result.outcome !== 'success') {
+      health.jobsFailed++
+      health.lastError = result.error
+    }
+    health.avgDurationMs = (health.avgDurationMs * (health.jobsProcessed - 1) + result.durationMs) / health.jobsProcessed
+    health.isHealthy = health.jobsProcessed === 0 || health.jobsFailed / health.jobsProcessed < 0.7
+    workerHealth.set(workerId, health)
+
+    const w = workerSnapshots[workerId]
+    w.completed++
+    w.lastError = result.error ?? ''
+    w.lastResult = result.outcome === 'success' ? 'Check passed' : result.outcome === 'verification_failed' ? 'Loaded, but verification did not pass' : 'Page check failed'
+    w.status = result.checkPassed ? 'passed' : 'failed'
+    publishWorker(workerId)
+    send({ kind: 'progress', current: w.completed, total: jobs.length, url: job.url })
+
+    // Emit structured result event for analytics/UI
+    send({ kind: 'worker-result', workerId, jobId: job.id, outcome: result.outcome, durationMs: result.durationMs, proxyUsed: result.proxyUsed, url: job.url, error: result.error, completedAt: Date.now() } as any)
+    void recordCheckResult(result.checkPassed)
+  }
+
+  // ---- Worker loop: pulls from queue, retries with backoff, drains DLQ ----
+  const workerLoop = async (workerId: number) => {
+    const backoff = (attempt: number) => Math.min(1000 * Math.pow(2, attempt), 30000)
+    while (token === runToken) {
+      // Check visibility timeout on leases: re-queue stalled jobs
+      const now = Date.now()
+      for (const [jobId, lease] of activeLeases) {
+        if (now - lease.startedAt > VISIBILITY_TIMEOUT_MS && lease.token === token) {
+          activeLeases.delete(jobId)
+          const stalledJob = jobs.find(j => j.id === jobId) ?? retryQueue.find(r => r.job.id === jobId)?.job
+          if (stalledJob) {
+            stalledJob.attempt++
+            if (stalledJob.attempt < stalledJob.maxAttempts) {
+              retryQueue.push({ job: stalledJob, runAt: now + backoff(stalledJob.attempt) })
+              log('warning', `Worker ${workerId + 1}: job ${jobId.slice(0, 6)} stalled; re-queuing for retry ${stalledJob.attempt}/${stalledJob.maxAttempts}.`)
+            } else {
+              deadLetterQueue.push(stalledJob)
+              log('error', `Worker ${workerId + 1}: job ${jobId.slice(0, 6)} moved to dead letter queue (max attempts reached).`)
             }
-            closeWorkerView(workerId)
-            let workerSession = sessionForWorker.get(workerId)
-            if (!workerSession) { workerSession = session.fromPartition(`open-web-qa-${randomUUID()}`); sessionForWorker.set(workerId, workerSession) }
-            await resetSession(workerSession)
-            const view = await createBrowser(config, workerId, url, attemptProxy, workerSession, onRequestError)
-            viewForWorker.set(workerId, view)
-            workerSnapshots[workerId].lastLoadMs = Date.now() - loadStartedAt
-            await recordPageView(url)
-            workerSnapshots[workerId].status = 'waiting'
-            workerSnapshots[workerId].lastResult = 'Page loaded; waiting before checks'
-            publishWorker(workerId)
-            log('success', `Worker ${workerId + 1} opened ${new URL(url).host} (cycle ${cycle}).`)
-            state('waiting', `Worker ${workerId + 1}: waiting ${config.waitSeconds}s before checks.`)
-            await sleep(config.waitSeconds * 1000, token)
-            await waitWhilePaused(token)
-            const ready = await pageEval<string>(view, `document.readyState`)
-            log('info', `Worker ${workerId + 1}: document state ${ready}.`)
-            if (config.scrollQa) {
-              const qa = await pageEval<{ width: number; height: number; scrollHeight: number }>(view, `(() => { const before = window.scrollY; window.scrollTo(0, Math.min(300, document.documentElement.scrollHeight)); const result = { width: innerWidth, height: innerHeight, scrollHeight: document.documentElement.scrollHeight }; window.scrollTo(0, before); return result })()`)
-              log('success', `Worker ${workerId + 1}: viewport ${qa.width} × ${qa.height}; document height ${qa.scrollHeight}px.`)
-            }
-            if (config.fullPageScroll) {
-              log('info', `Worker ${workerId + 1}: scrolling from the top to the page end and back.`)
-              const sweep = await scrollPageToEndAndBack(view, token)
-              log(sweep.reachedBottom && sweep.returnedToTop ? 'success' : 'warning', `Worker ${workerId + 1}: full-page scroll sweep ${sweep.reachedBottom ? 'reached the bottom' : 'stopped because the page did not scroll'} at ${sweep.height}px (${sweep.downSteps} down, ${sweep.upSteps} up); ${sweep.returnedToTop ? 'returned to the top' : 'could not return to the top'}.`)
-            }
-            workerSnapshots[workerId].status = 'checking'
-            workerSnapshots[workerId].lastResult = 'Inspecting page and target'
-            publishWorker(workerId)
-            state('searching', `Worker ${workerId + 1}: looking for the configured target.`)
-            const target = await pageEval<{ found: boolean; label: string; safe: boolean }>(view, targetScript(config.selector, config.targetText))
-            if (!target.found) throw new Error('No matching safe target was found.')
-            log('success', `Worker ${workerId + 1} found target: ${target.label || '(unlabeled control)'}`)
-            await waitWhilePaused(token)
-            state('clicking', `Worker ${workerId + 1}: clicking the matched target.`)
-            actionAttempted = true
-            const clickResult = await pageEval<{ clicked: boolean; reason?: string }>(view, clickScript)
-            if (!clickResult.clicked) throw new Error(clickResult.reason ?? 'Click skipped.')
-            state('verifying', `Worker ${workerId + 1}: checking the page after interaction.`)
-            await new Promise(resolve => setTimeout(resolve, 600))
-            const result = await pageEval<{ url: string; text: string }>(view, `({ url: location.href, text: document.body?.innerText?.slice(0, 20000) || '' })`)
-            const urlOk = !config.expectedUrl || result.url.includes(config.expectedUrl)
-            const textOk = !config.expectedText || result.text.toLowerCase().includes(config.expectedText.toLowerCase())
-            checkPassed = urlOk && textOk
-            if (!urlOk || !textOk) log('warning', `Worker ${workerId + 1}: verification did not match at ${result.url}`)
-            else log('success', `Worker ${workerId + 1}: verification passed at ${result.url}`)
-            succeeded = true
-            break
-          } catch (error) {
-            if (token !== runToken) throw new Error('Run stopped.')
-            const message = describeWorkerError(error, config.proxy.enabled)
-            workerSnapshots[workerId].lastError = message
-            publishWorker(workerId)
-            if (actionAttempted) { log('warning', `Worker ${workerId + 1}: click was attempted; suppressing retries to avoid repeating the action. ${message}`); break }
-            if (attempt < config.retries) log('warning', `Worker ${workerId + 1}: ${message} Retrying (${attempt + 1}/${config.retries}).`)
-            else log('error', `Worker ${workerId + 1}: ${message}`)
           }
         }
-        closeWorkerView(workerId)
-        if (!succeeded) log('warning', `Worker ${workerId + 1}: URL check ended without a passing result.`)
-        if (checkPassed) passedCount++
-        await recordCheckResult(checkPassed)
-        completed++
-        workerSnapshots[workerId].completed++
-        workerSnapshots[workerId].status = checkPassed ? 'passed' : 'failed'
-        workerSnapshots[workerId].lastResult = checkPassed ? 'Check passed' : succeeded ? 'Loaded, but verification did not pass' : 'Page check failed'
-        publishWorker(workerId)
-        send({ kind: 'progress', current: completed, total, url })
       }
-    })
+
+      // Pick next job: retry queue (due first), then main queue
+      let job: WorkerJob | null = null
+      const due = retryQueue.findIndex(r => r.runAt <= now)
+      if (due >= 0) {
+        const entry = retryQueue.splice(due, 1)[0]
+        job = entry.job
+      } else if (jobQueue.length > 0) {
+        job = jobQueue.shift()!
+      }
+
+      if (!job) {
+        // No more work; check if retry queue still has pending items
+        if (retryQueue.length === 0 && jobQueue.length === 0) break
+        await new Promise(resolve => setTimeout(resolve, 200))
+        continue
+      }
+
+      if (token !== runToken) break
+      taskIndexForWorker.set(workerId, job.attempt)
+
+      workerSnapshots[workerId].status = 'loading'
+      workerSnapshots[workerId].url = job.domain
+      workerSnapshots[workerId].lastError = ''
+      workerSnapshots[workerId].lastResult = `Loading cycle ${job.cycle}`
+      publishWorker(workerId)
+
+      // Acquire session (reuse or new)
+      let workerSession = sessionForWorker.get(workerId)
+      if (!workerSession) {
+        workerSession = session.fromPartition(`open-web-qa-${randomUUID()}`)
+        sessionForWorker.set(workerId, workerSession)
+      }
+
+      closeWorkerView(workerId)
+      const onRequestError = (requestUrl: string, errorCode: string, resourceType: string, fromCache: boolean) => {
+        workerSnapshots[workerId].failedRequests++
+        let host = 'Web resource'
+        try { host = new URL(requestUrl).host } catch { /* keep generic */ }
+        workerSnapshots[workerId].lastError = `${resourceType} ${host}: ${errorCode}${fromCache ? ' (cache)' : ''}`
+        publishWorker(workerId)
+      }
+      let view: WebContentsView
+      try {
+        // Reset the (possibly reused) session before loading so jobs stay isolated.
+        await resetSession(workerSession)
+        view = await createBrowser(config, workerId, job.url, proxyForWorker(workerId, job.attempt), workerSession, onRequestError)
+        viewForWorker.set(workerId, view)
+      } catch (error) {
+        const message = describeWorkerError(error, config.proxy.enabled)
+        publishResult(workerId, job, { outcome: 'launch_error', checkPassed: false, error: message, durationMs: 0, proxyUsed: describeProxy(proxyForWorker(workerId, job.attempt)) })
+        closeWorkerView(workerId)
+        continue
+      }
+
+      const result = await executeJob(view, workerId, job, onRequestError)
+      result.proxyUsed = describeProxy(proxyForWorker(workerId, job.attempt))
+      publishResult(workerId, job, result)
+
+      closeWorkerView(workerId)
+
+      if (result.outcome !== 'success' && job.attempt < job.maxAttempts && token === runToken) {
+        job.attempt++
+        retryQueue.push({ job, runAt: Date.now() + backoff(job.attempt) })
+        log('warning', `Worker ${workerId + 1}: job ${job.id.slice(0, 6)} failed (${result.outcome}); retry ${job.attempt}/${job.maxAttempts} in ${backoff(job.attempt)}ms.`)
+      } else if (result.outcome !== 'success') {
+        deadLetterQueue.push(job)
+        log('error', `Worker ${workerId + 1}: job ${job.id.slice(0, 6)} moved to dead letter queue (${result.outcome}).`)
+      }
+    }
+    // Worker finished: mark idle
+    workerSnapshots[workerId].status = 'idle'
+    workerSnapshots[workerId].lastResult = 'Queue finished'
+    publishWorker(workerId)
+    activeWorkerCount = Math.max(0, activeWorkerCount - 1)
+    send({ kind: 'workers', count: activeWorkerCount })
+  }
+
+  try {
+    state('loading', 'Opening isolated browser sessions.')
+    const workers = Array.from({ length: concurrency }, (_, workerId) => workerLoop(workerId))
     await Promise.allSettled(workers)
+
+    // Drain dead letter queue report
+    if (deadLetterQueue.length > 0) {
+      log('warning', `${deadLetterQueue.length} check${deadLetterQueue.length === 1 ? '' : 's'} exhausted all retries and were moved to the dead letter queue.`)
+    }
+
+    const completedCount = workerSnapshots.reduce((sum, w) => sum + w.completed, 0)
     if (token !== runToken && runToken === token + 1) state('stopped', 'Run stopped by user.')
     else if (token === runToken) {
-      log('info', `Run complete: ${completed}/${total} checks completed (${passedCount} passed, ${completed - passedCount} failed).`)
-      state('complete', `Run finished: ${passedCount}/${completed} passed.`)
+      log('info', `Run complete: ${completedCount}/${jobs.length} checks finished.`)
+      state('complete', `Run finished: ${completedCount} checks processed.`)
     }
   } catch (error) {
     if (token !== runToken && runToken === token + 1) { state('stopped', 'Run stopped by user.'); return }
@@ -529,6 +779,8 @@ async function run(config: RunConfig) {
       }
       browsers.clear()
     }
+    // Clear run-scoped queue state (retry queue / DLQ persist across runs for inspection)
+    queueClosed = true
   }
 }
 
@@ -545,7 +797,9 @@ function createWindow() {
 
   ipcMain.handle('internal:bridge-status', async (event) => {
     assertAppSender(event.sender)
-    return bridge ? bridge.getStatus() : { active: false, host: '', port: 0, upstream: null, upstreamLabel: pendingUpstream ? `${String(pendingUpstream.protocol).toUpperCase()} · ${pendingUpstream.host}:${pendingUpstream.port}` : 'Direct', stats: { connections: 0, activeTunnels: 0, bytesIn: 0, bytesOut: 0, blocked: 0 }, requireUpstream: pendingRequireUpstream }
+    if (bridge) { syncStoreFromBridge(bridge); return bridge.getStatus() }
+    const current = currentExitNode()
+    return { active: false, host: '', port: 0, upstream: null, upstreamLabel: current ? `${current.protocol.toUpperCase()} · ${current.host}:${current.port}` : pendingUpstream ? `${String(pendingUpstream.protocol).toUpperCase()} · ${pendingUpstream.host}:${pendingUpstream.port}` : 'Direct', stats: { connections: 0, activeTunnels: 0, bytesIn: 0, bytesOut: 0, blocked: 0 }, requireUpstream: pendingRequireUpstream, exitNodes: exitNodeStore.map(sanitizeExitNode), currentExitNode: current ? sanitizeExitNode(current) : null }
   })
 
   ipcMain.handle('internal:bridge-set-require-upstream', async (event, required) => {
@@ -560,7 +814,14 @@ function createWindow() {
     try {
       if (enabled && !bridge) {
         bridge = new ProxyBridge()
-        if (pendingUpstream) bridge.setUpstream(pendingUpstream)
+        // Seed exit nodes from the shared store so the VPN tab works out of the box.
+        for (const node of exitNodeStore) bridge.addExitNode(node)
+        // Apply selected exit node as upstream if one is chosen
+        if (currentExitNodeId && exitNodeStore.some(n => n.id === currentExitNodeId)) {
+          bridge.setCurrentExitNode(currentExitNodeId)
+        } else if (pendingUpstream) {
+          bridge.setUpstream(pendingUpstream)
+        }
         bridge.setRequireUpstream(pendingRequireUpstream)
         await bridge.start()
       } else if (!enabled && bridge) {
@@ -586,6 +847,94 @@ function createWindow() {
     return await bridge.testUpstream()
   })
 
+  // ---- VPN / exit node handlers ----
+  ipcMain.handle('vpn:add-exit-node', async (event, node) => {
+    assertAppSender(event.sender)
+    const exitNode = node as ExitNode
+    if (!exitNode || !exitNode.id || !exitNode.host || !exitNode.port) return { success: false, error: 'Invalid exit node.' }
+    const normalized: ExitNode = { ...exitNode, username: exitNode.username ?? '', password: exitNode.password ?? '', isHealthy: true }
+    const existing = exitNodeStore.findIndex(n => n.id === normalized.id)
+    if (existing >= 0) exitNodeStore[existing] = normalized
+    else exitNodeStore.push(normalized)
+    if (bridge) bridge.addExitNode(normalized)
+    return { success: true }
+  })
+
+  ipcMain.handle('vpn:remove-exit-node', async (event, id) => {
+    assertAppSender(event.sender)
+    const index = exitNodeStore.findIndex(n => n.id === id)
+    if (index >= 0) exitNodeStore.splice(index, 1)
+    if (currentExitNodeId === id) currentExitNodeId = null
+    if (bridge) bridge.removeExitNode(id as string)
+    return { success: true }
+  })
+
+  ipcMain.handle('vpn:list-exit-nodes', async (event) => {
+    assertAppSender(event.sender)
+    if (bridge) syncStoreFromBridge(bridge)
+    return { success: true, nodes: exitNodeStore.map(sanitizeExitNode) }
+  })
+
+  ipcMain.handle('vpn:select-exit-node', async (event, id) => {
+    assertAppSender(event.sender)
+    const nextId = id ? String(id) : null
+    if (nextId && !exitNodeStore.some(n => n.id === nextId)) return { success: false, error: 'Exit node not found.' }
+    currentExitNodeId = nextId
+    if (bridge) {
+      bridge.setCurrentExitNode(nextId)
+      if (!nextId && pendingUpstream) bridge.setUpstream(pendingUpstream)
+    }
+    return { success: true }
+  })
+
+  ipcMain.handle('vpn:test-exit-node', async (event, id) => {
+    assertAppSender(event.sender)
+    if (!exitNodeStore.some(n => n.id === id)) return { ok: false, message: 'Exit node not found.', latencyMs: null, ip: null }
+    const tester = bridge ?? makeTestBridge()
+    const result = await tester.testExitNode(id as string)
+    if (bridge) syncStoreFromBridge(bridge)
+    else syncStoreFromBridge(tester)
+    return result
+  })
+
+  ipcMain.handle('vpn:health-check-all-exit-nodes', async (event) => {
+    assertAppSender(event.sender)
+    const tester = bridge ?? makeTestBridge()
+    const results = await tester.healthCheckAll()
+    if (bridge) syncStoreFromBridge(bridge)
+    else syncStoreFromBridge(tester)
+    return { ok: true, results }
+  })
+
+
+// Free public exit nodes (examples). These come from public free-proxy lists and may
+// go offline at any time — users can import their own list or add nodes manually.
+const DEFAULT_EXIT_NODES: ExitNode[] = [
+  { id: 'exit-us-1', name: 'US - Free Proxy 1', country: 'United States', city: 'New York', host: '104.238.159.165', port: 80, protocol: 'http', isHealthy: true },
+  { id: 'exit-de-1', name: 'DE - Free Proxy 1', country: 'Germany', city: 'Berlin', host: '51.158.114.237', port: 3128, protocol: 'http', isHealthy: true },
+  { id: 'exit-gb-1', name: 'GB - Free Proxy 1', country: 'United Kingdom', city: 'London', host: '51.89.193.141', port: 8080, protocol: 'http', isHealthy: true },
+  { id: 'exit-sg-1', name: 'SG - Free Proxy 1', country: 'Singapore', city: 'Singapore', host: '103.149.206.25', port: 8080, protocol: 'http', isHealthy: true },
+  { id: 'exit-jp-1', name: 'JP - Free Proxy 1', country: 'Japan', city: 'Tokyo', host: '133.130.113.118', port: 3128, protocol: 'http', isHealthy: true },
+]
+
+// Module-level exit node store so exit nodes can be managed while the bridge is
+// stopped; every new ProxyBridge instance is seeded from this store.
+const exitNodeStore: ExitNode[] = DEFAULT_EXIT_NODES.map(node => ({ ...node }))
+let currentExitNodeId: string | null = null
+function sanitizeExitNode(node: ExitNode): ExitNode { return { ...node, password: '' } }
+function currentExitNode(): ExitNode | null { return currentExitNodeId ? exitNodeStore.find(n => n.id === currentExitNodeId) ?? null : null }
+function syncStoreFromBridge(b: ProxyBridge) {
+  const live = new Map(b.getExitNodes().map(n => [n.id, n]))
+  for (const node of exitNodeStore) {
+    const updated = live.get(node.id)
+    if (updated) { node.isHealthy = updated.isHealthy; node.latencyMs = updated.latencyMs; node.ip = updated.ip; node.lastChecked = updated.lastChecked }
+  }
+}
+function makeTestBridge(): ProxyBridge {
+  const temp = new ProxyBridge()
+  for (const node of exitNodeStore) temp.addExitNode({ ...node })
+  return temp
+}
 
 app.whenReady().then(() => {
   createWindow()
@@ -616,10 +965,29 @@ app.whenReady().then(() => {
     await fs.mkdir(app.getPath('userData'), { recursive: true })
     await fs.writeFile(join(app.getPath('userData'), 'settings.json'), JSON.stringify({ ...safe, proxy, proxyProfiles, encryptedProxyPassword }, null, 2), 'utf8')
   })
-  ipcMain.handle('run:start', async (event, raw) => { assertAppSender(event.sender); const config = configSchema.parse(raw); safeUrl(config.url); config.urls.forEach(safeUrl); void run(config) })
+  ipcMain.handle('run:start', async (event, raw) => {
+    assertAppSender(event.sender)
+    if (isRunning) {
+      return { success: false, error: 'A run is already in progress. Stop it before starting a new one.' }
+    }
+    isRunning = true
+    const config = configSchema.parse(raw)
+    safeUrl(config.url)
+    config.urls.forEach(safeUrl)
+    activeRun = run(config)
+    try {
+      await activeRun
+      return { success: true }
+    } catch (error) {
+      return { success: false, error: error instanceof Error ? error.message : 'Run failed.' }
+    } finally {
+      activeRun = null
+      isRunning = false
+    }
+  })
   ipcMain.handle('run:pause', event => { assertAppSender(event.sender); paused = true; state('waiting', 'Paused.'); log('info', 'Run paused.') })
   ipcMain.handle('run:resume', event => { assertAppSender(event.sender); paused = false; pauseWaiters.splice(0).forEach(resolve => resolve()); log('info', 'Run resumed.') })
-  ipcMain.handle('run:stop', event => { assertAppSender(event.sender); runToken++; paused = false; pauseWaiters.splice(0).forEach(resolve => resolve()); for (const view of browsers.values()) view.webContents.stop(); log('warning', 'Run stopped.') })
+  ipcMain.handle('run:stop', event => { assertAppSender(event.sender); runToken++; paused = false; pauseWaiters.splice(0).forEach(resolve => resolve()); isRunning = false; for (const view of browsers.values()) view.webContents.stop(); log('warning', 'Run stopped.') })
   ipcMain.handle('proxy:check', async (event, rawProxy, rawUrl) => {
     assertAppSender(event.sender)
     const proxy = proxySchema.parse(rawProxy)

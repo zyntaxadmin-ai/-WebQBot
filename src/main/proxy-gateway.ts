@@ -1,6 +1,8 @@
 import net from 'net'
 import http from 'http'
-import type { ProxyConfig } from '../shared/types'
+import https from 'https'
+import tls from 'tls'
+import type { ExitNode, ProxyConfig } from '../shared/types'
 
 export type BridgeStats = {
   connections: number
@@ -18,6 +20,9 @@ export type BridgeStatus = {
   upstreamLabel: string | null
   stats: BridgeStats
   requireUpstream: boolean
+  // VPN / exit node info
+  exitNodes: ExitNode[]
+  currentExitNode: ExitNode | null
 }
 
 type ParsedTarget = {
@@ -35,6 +40,39 @@ type BindRemote = (remote: net.Socket, toRemote: Buffer | null, toClient?: Buffe
 
 const HEAD_END = Buffer.from('\r\n\r\n')
 
+function stripBrackets(host: string): string {
+  return host.startsWith('[') && host.endsWith(']') ? host.slice(1, -1) : host
+}
+
+function formatAuthority(host: string, port: number, omitDefaultPort = false): string {
+  const bare = stripBrackets(host)
+  const formattedHost = bare.includes(':') ? `[${bare}]` : bare
+  if (omitDefaultPort && (port === 80 || port === 443)) return formattedHost
+  return `${formattedHost}:${port}`
+}
+
+function ipv6ToBuffer(input: string): Buffer {
+  let addr = stripBrackets(input).toLowerCase()
+  if (addr.includes('.')) {
+    const separator = addr.lastIndexOf(':')
+    const octets = addr.slice(separator + 1).split('.').map(Number)
+    if (octets.length !== 4 || octets.some(value => !Number.isInteger(value) || value < 0 || value > 255)) throw new Error('Invalid IPv6 address')
+    addr = `${addr.slice(0, separator + 1)}${((octets[0] << 8) | octets[1]).toString(16)}:${((octets[2] << 8) | octets[3]).toString(16)}`
+  }
+  const halves = addr.split('::')
+  if (halves.length > 2) throw new Error('Invalid IPv6 address')
+  const left = halves[0] ? halves[0].split(':') : []
+  const right = halves.length === 2 && halves[1] ? halves[1].split(':') : []
+  const parts = halves.length === 2 ? [...left, ...Array(Math.max(0, 8 - left.length - right.length)).fill('0'), ...right] : left
+  if (parts.length !== 8) throw new Error('Invalid IPv6 address')
+  const buffer = Buffer.alloc(16)
+  parts.forEach((part, index) => {
+    if (!/^[0-9a-f]{1,4}$/.test(part)) throw new Error('Invalid IPv6 address')
+    buffer.writeUInt16BE(parseInt(part, 16), index * 2)
+  })
+  return buffer
+}
+
 export class ProxyBridge {
   private server: net.Server | null = null
   private host: string
@@ -47,9 +85,13 @@ export class ProxyBridge {
   private bytesIn = 0
   private bytesOut = 0
   private blocked = 0
+  private activeTunnelCount = 0
   // When true, a connection that arrives while no upstream proxy is set is refused instead of
   // silently leaving from this computer's own IP.
   private requireUpstream = false
+  // VPN / exit node support
+  private exitNodePool: Map<string, ExitNode> = new Map()
+  private currentExitNodeId: string | null = null
 
   constructor(port: number = 8899, host: string = '127.0.0.1') {
     this.host = host
@@ -63,6 +105,88 @@ export class ProxyBridge {
 
   setRequireUpstream(required: boolean) {
     this.requireUpstream = required
+  }
+
+  // ---- Exit node management (VPN-style multi-exit bridge) ----
+  addExitNode(node: ExitNode) {
+    this.exitNodePool.set(node.id, { ...node, isHealthy: true })
+  }
+
+  removeExitNode(id: string) {
+    this.exitNodePool.delete(id)
+    if (this.currentExitNodeId === id) this.currentExitNodeId = null
+  }
+
+  getExitNodes(): ExitNode[] {
+    return [...this.exitNodePool.values()]
+  }
+
+  setCurrentExitNode(id: string | null) {
+    const node = id ? this.exitNodePool.get(id) : null
+    if (node) {
+      this.currentExitNodeId = id
+      this.upstream = {
+        enabled: true,
+        protocol: node.protocol,
+        host: node.host,
+        port: node.port,
+        username: node.username ?? '',
+        password: node.password ?? ''
+      }
+    } else {
+      this.currentExitNodeId = null
+      this.upstream = null
+    }
+  }
+
+  getCurrentExitNode(): ExitNode | null {
+    return this.currentExitNodeId ? this.exitNodePool.get(this.currentExitNodeId) ?? null : null
+  }
+
+  async testExitNode(id: string): Promise<{ ok: boolean; latencyMs: number | null; ip: string | null }> {
+    const node = this.exitNodePool.get(id)
+    if (!node) return { ok: false, latencyMs: null, ip: null }
+    const start = Date.now()
+    try {
+      const ip = await this.fetchThroughProxy({
+        enabled: true,
+        protocol: node.protocol,
+        host: node.host,
+        port: node.port,
+        username: node.username ?? '',
+        password: node.password ?? ''
+      })
+      const latencyMs = Date.now() - start
+      const isHealthy = ip !== null
+      const existing = this.exitNodePool.get(id)
+      if (existing) {
+        existing.latencyMs = latencyMs
+        existing.lastChecked = Date.now()
+        existing.isHealthy = isHealthy
+        existing.ip = ip ?? undefined
+        this.exitNodePool.set(id, existing)
+      }
+      return { ok: isHealthy, latencyMs, ip }
+    } catch {
+      const existing = this.exitNodePool.get(id)
+      if (existing) {
+        existing.latencyMs = undefined
+        existing.lastChecked = Date.now()
+        existing.isHealthy = false
+        existing.ip = undefined
+        this.exitNodePool.set(id, existing)
+      }
+      return { ok: false, latencyMs: null, ip: null }
+    }
+  }
+
+  async healthCheckAll(): Promise<{ id: string; ok: boolean; latencyMs: number | null; ip: string | null }[]> {
+    const results: { id: string; ok: boolean; latencyMs: number | null; ip: string | null }[] = []
+    for (const [id] of this.exitNodePool) {
+      const result = await this.testExitNode(id)
+      results.push({ id, ok: result.ok, latencyMs: result.latencyMs, ip: result.ip })
+    }
+    return results
   }
 
   start() {
@@ -163,7 +287,12 @@ export class ProxyBridge {
     const bindRemote = (r: net.Socket, toRemote: Buffer | null, toClient: Buffer | null = null) => {
       remote = r
       this.activeSockets.add(r)
+      this.activeTunnelCount += 1
+      let cleaned = false
       const cleanup = () => {
+        if (cleaned) return
+        cleaned = true
+        this.activeTunnelCount = Math.max(0, this.activeTunnelCount - 1)
         this.activeSockets.delete(r)
         this.activeSockets.delete(socket)
         r.destroy()
@@ -197,12 +326,21 @@ export class ProxyBridge {
     socket.on('data', onData)
   }
 
+  private connectUpstream(up: ProxyConfig, onConnect: () => void): net.Socket {
+    const host = stripBrackets(up.host.trim())
+    if (up.protocol === 'https') {
+      return tls.connect({ port: up.port, host, servername: net.isIP(host) ? undefined : host }, onConnect)
+    }
+    return net.connect({ port: up.port, host }, onConnect)
+  }
+
   private handleHttpTunnel(socket: net.Socket, up: ProxyConfig, target: ParsedTarget, head: string, remainder: Buffer, bind: BindRemote) {
     if (target.isConnect) {
-      const lines = [`CONNECT ${target.host}:${target.port} HTTP/1.1`, `Host: ${target.host}:${target.port}`]
+      const authority = formatAuthority(target.host, target.port)
+      const lines = [`CONNECT ${authority} HTTP/1.1`, `Host: ${authority}`]
       if (up.username) lines.push(`Proxy-Authorization: Basic ${Buffer.from(`${up.username}:${up.password}`).toString('base64')}`)
       lines.push('', '')
-      const upstreamSocket = net.connect({ port: up.port, host: up.host }, () => {
+      const upstreamSocket = this.connectUpstream(up, () => {
         upstreamSocket.write(lines.join('\r\n'))
       })
       let respBuf = Buffer.alloc(0)
@@ -228,15 +366,15 @@ export class ProxyBridge {
       upstreamSocket.on('error', () => { socket.destroy(); upstreamSocket.destroy() })
       socket.on('close', () => upstreamSocket.destroy())
     } else {
-      // Plain HTTP through an HTTP proxy: forward the original head (absolute
+      // Plain HTTP through an HTTP(S) proxy: forward the original head (absolute
       // form) plus any already-buffered body bytes.
-      const upstreamSocket = net.connect({ port: up.port, host: up.host }, () => {
+      const upstreamSocket = this.connectUpstream(up, () => {
         // Extra headers must come AFTER the request line; putting them first makes the proxy reject the request (400).
         const lines = head.replace(/\r\n\r\n$/, '').split('\r\n')
         const headers = up.username ? lines.slice(1).filter(line => !/^Proxy-Authorization:/i.test(line)) : lines.slice(1)
         const extra: string[] = []
         if (up.username) extra.push(`Proxy-Authorization: Basic ${Buffer.from(`${up.username}:${up.password}`).toString('base64')}`)
-        if (!headers.some(line => /^Host:/i.test(line))) extra.push(`Host: ${target.host}:${target.port}`)
+        if (!headers.some(line => /^Host:/i.test(line))) extra.push(`Host: ${formatAuthority(target.host, target.port, target.port === 80 || target.port === 443)}`)
         upstreamSocket.write([lines[0], ...extra, ...headers].join('\r\n') + '\r\n\r\n')
         bind(upstreamSocket, remainder.length ? remainder : null)
       })
@@ -245,7 +383,7 @@ export class ProxyBridge {
   }
 
   private handleSocks5Tunnel(socket: net.Socket, up: ProxyConfig, target: ParsedTarget, head: string, remainder: Buffer, bind: BindRemote) {
-    const s = net.connect({ port: up.port, host: up.host })
+    const s = net.connect({ port: up.port, host: stripBrackets(up.host.trim()) })
     let stage: 'greeting' | 'auth' | 'request' | 'done' = 'greeting'
     let respBuf = Buffer.alloc(0)
 
@@ -319,16 +457,7 @@ export class ProxyBridge {
   }
 
   private socksSendRequest(s: net.Socket, target: ParsedTarget) {
-    const isIpv4 = /^\d+\.\d+\.\d+\.\d+$/.test(target.host)
-    const hostBuf = isIpv4
-      ? Buffer.from(target.host.split('.').map(Number))
-      : Buffer.concat([Buffer.from([target.host.length]), Buffer.from(target.host)])
-    const request = Buffer.concat([
-      Buffer.from([5, 1, 0, isIpv4 ? 1 : 3]),
-      hostBuf,
-      Buffer.from([(target.port >> 8) & 0xff, target.port & 0xff])
-    ])
-    s.write(request)
+    s.write(buildSocks5Request(target.host, target.port))
   }
 
   private handleDirect(socket: net.Socket, target: ParsedTarget, head: string, remainder: Buffer, bind: BindRemote) {
@@ -349,26 +478,29 @@ export class ProxyBridge {
   private parseTarget(head: string): ParsedTarget | null {
     const lines = head.split('\r\n')
     const first = lines[0] ?? ''
-    const connect = first.match(/^CONNECT\s+([^:\s]+):(\d+)\s+HTTP\/\d/i)
-    if (connect) return { host: connect[1], port: Number(connect[2]), isConnect: true }
+    const connect = first.match(/^CONNECT\s+(\[[^\]]+\]|[^:\s]+):(\d+)\s+HTTP\/\d/i)
+    if (connect) return { host: stripBrackets(connect[1]), port: Number(connect[2]), isConnect: true }
 
-    const plain = first.match(/^(GET|POST|PUT|DELETE|HEAD|OPTIONS)\s+(https?:\/\/([^:\/\s]+):(\d+)?)/i)
+    const plain = first.match(/^(GET|POST|PUT|DELETE|HEAD|OPTIONS|PATCH)\s+(https?:\/\/(\[[^\]]+\]|[^:\/\s]+)(?::(\d+))?)/i)
     if (plain) {
       const isHttps = plain[2].toLowerCase().startsWith('https:')
       const port = plain[4] ? Number(plain[4]) : (isHttps ? 443 : 80)
-      return { host: plain[3], port, isConnect: isHttps }
+      return { host: stripBrackets(plain[3]), port, isConnect: isHttps }
     }
 
     // Origin-form request: rely on the Host header.
-    const origin = first.match(/^(GET|POST|PUT|DELETE|HEAD|OPTIONS)\s+\S+/i)
+    const origin = first.match(/^(GET|POST|PUT|DELETE|HEAD|OPTIONS|PATCH)\s+\S+/i)
     if (origin) {
       const hostLine = lines.find(l => /^Host:/i.test(l))
-      const m = hostLine?.match(/^Host:\s*([^\s]+):(\d+)/i)
-      if (m) {
-        return { host: m[1], port: Number(m[2]) || 80, isConnect: false }
+      const hostValue = hostLine?.replace(/^Host:\s*/i, '').trim()
+      if (hostValue) {
+        const bracketed = hostValue.match(/^\[([^\]]+)\](?::(\d+))?$/i)
+        if (bracketed) return { host: bracketed[1], port: bracketed[2] ? Number(bracketed[2]) : 80, isConnect: false }
+        const withPort = hostValue.match(/^([^:\s]+):(\d+)$/)
+        if (withPort) return { host: withPort[1], port: Number(withPort[2]) || 80, isConnect: false }
+        const hostOnly = hostValue.match(/^([^:\s]+)$/)
+        if (hostOnly) return { host: hostOnly[1], port: 80, isConnect: false }
       }
-      const hostOnly = hostLine?.match(/^Host:\s*([^:\s]+)\s*$/i)
-      if (hostOnly) return { host: hostOnly[1], port: 80, isConnect: false }
     }
     return null
   }
@@ -387,16 +519,18 @@ export class ProxyBridge {
       active: this.isActive,
       host: this.host,
       port: this.port,
-      upstream: this.upstream,
-      upstreamLabel: this.upstream ? `${this.upstream.protocol.toUpperCase()} · ${this.upstream.host}:${this.upstream.port}` : 'Direct',
+      upstream: this.upstream ? { ...this.upstream, password: '' } : null,
+      upstreamLabel: this.upstream ? `${this.upstream.protocol.toUpperCase()} · ${formatAuthority(this.upstream.host, this.upstream.port)}` : 'Direct',
       stats: {
         connections: this.connections,
-        activeTunnels: Math.max(0, Math.floor(this.activeSockets.size / 2)),
+        activeTunnels: this.activeTunnelCount,
         bytesIn: this.bytesIn,
         bytesOut: this.bytesOut,
         blocked: this.blocked
       },
-      requireUpstream: this.requireUpstream
+      requireUpstream: this.requireUpstream,
+      exitNodes: [...this.exitNodePool.values()].map(n => ({ ...n, password: '' })),
+      currentExitNode: this.currentExitNodeId ? this.exitNodePool.get(this.currentExitNodeId) ?? null : null
     }
   }
 
@@ -432,14 +566,18 @@ export class ProxyBridge {
 
   private fetchThroughProxy(up: ProxyConfig): Promise<string | null> {
     return new Promise(resolve => {
-      const auth = up.username ? `Proxy-Authorization: Basic ${Buffer.from(`${up.username}:${up.password}`).toString('base64')}` : ''
-      const req = http.request({
-        host: up.host,
+      const host = stripBrackets(up.host.trim())
+      const headers: Record<string, string> = { Host: 'api.ipify.org' }
+      if (up.username) headers['Proxy-Authorization'] = `Basic ${Buffer.from(`${up.username}:${up.password}`).toString('base64')}`
+      const options: https.RequestOptions = {
+        host,
         port: up.port,
         method: 'GET',
         path: 'http://api.ipify.org/',
-        headers: { Host: 'api.ipify.org', ...(auth ? { [auth.split(':')[0]]: auth.split(': ').slice(1).join(': ') } : {}) }
-      }, res => {
+        headers,
+        ...(up.protocol === 'https' ? { servername: net.isIP(host) ? undefined : host } : {})
+      }
+      const req = (up.protocol === 'https' ? https : http).request(options, res => {
         let body = ''
         res.on('data', c => { body += c })
         res.on('end', () => resolve(res.statusCode === 200 ? body.trim() : null))
@@ -452,7 +590,7 @@ export class ProxyBridge {
 
   private fetchThroughSocks5(up: ProxyConfig, host: string, port: number): Promise<string | null> {
     return new Promise(resolve => {
-      const s = net.connect({ port: up.port, host: up.host }, () => {
+      const s = net.connect({ port: up.port, host: stripBrackets(up.host.trim()) }, () => {
         s.write(Buffer.from(up.username ? [5, 2, 0, 2] : [5, 1, 0]))
       })
       let stage: 'greeting' | 'auth' | 'request' | 'done' = 'greeting'
@@ -509,12 +647,30 @@ export class ProxyBridge {
   }
 
   private socksSendRequestTo(s: net.Socket, host: string, port: number) {
-    const isIpv4 = /^\d+\.\d+\.\d+\.\d+$/.test(host)
-    const hostBuf = isIpv4 ? Buffer.from(host.split('.').map(Number)) : Buffer.concat([Buffer.from([host.length]), Buffer.from(host)])
-    s.write(Buffer.concat([
-      Buffer.from([5, 1, 0, isIpv4 ? 1 : 3]),
-      hostBuf,
-      Buffer.from([(port >> 8) & 0xff, port & 0xff])
-    ]))
+    s.write(buildSocks5Request(host, port))
   }
+}
+
+function buildSocks5Request(host: string, port: number): Buffer {
+  const hostname = stripBrackets(host.trim())
+  const ipVersion = net.isIP(hostname)
+  let addressType: number
+  let hostBuf: Buffer
+  if (ipVersion === 4) {
+    addressType = 1
+    hostBuf = Buffer.from(hostname.split('.').map(Number))
+  } else if (ipVersion === 6) {
+    addressType = 4
+    hostBuf = ipv6ToBuffer(hostname)
+  } else {
+    const encoded = Buffer.from(hostname)
+    if (encoded.length > 255) throw new Error('Hostname is too long for SOCKS5')
+    addressType = 3
+    hostBuf = Buffer.concat([Buffer.from([encoded.length]), encoded])
+  }
+  return Buffer.concat([
+    Buffer.from([5, 1, 0, addressType]),
+    hostBuf,
+    Buffer.from([(port >> 8) & 0xff, port & 0xff])
+  ])
 }
