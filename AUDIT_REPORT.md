@@ -1,5 +1,7 @@
 # Open Web QA — Deep Code Audit Report
 
+> **Latest verification (2026-12-17):** see [`VERIFICATION_REPORT.md`](VERIFICATION_REPORT.md). The live tests below were executed: the WebRTC STUN leak was reproduced and fixed with an all-frame guard preload, the dead default exit nodes were replaced with live-verified proxies, and the bridge credential/SOCKS5/stale-upstream bugs were fixed. "Live test needed" notes in this older report are superseded by that verification report.
+
 **Commit audited:** `c8a8780` (main, v0.1.19), followed by leak-remediation edits on `src/main/index.ts`, `src/main/proxy-gateway.ts`, `src/preload/index.ts`, `src/shared/types.ts`.
 
 **Scope:** UI/layout (`App.tsx`, `styles.css`, `index.html`, `main.tsx`), Electron engine (`src/main/index.ts`), Internal Bridge (`src/main/proxy-gateway.ts`), IPC/preload, and proxy / real-IP leak analysis.

@@ -98,7 +98,7 @@ function SettingsScreen() {
 function AboutScreen({ onBack }: { onBack: () => void }) {
   return <>
     <section className="dashboard-intro"><div><p className="eyebrow">ABOUT</p><h2>Open Web QA</h2><p className="muted">Free and open source desktop browser QA.</p></div><span className="secure-note">Version 0.1.19</span></section>
-    <article className="card about-screen-card"><div className="about-heading"><div className="brand-mark"><BrandMark/></div><div><b>Open Web QA</b><small>Local desktop app · MIT License</small></div></div><p>Pages are opened in isolated Chromium sessions. Proxy connections use an upstream endpoint that you provide; the app does not provide a proxy server.</p><div className="about-actions"><a className="text-button" href="https://opensource.org/license/mit" target="_blank" rel="noreferrer">Read the MIT License <ArrowUpRight size={12}/></a><button className="secondary-button" onClick={onBack}>Back to workspace</button></div></article>
+    <article className="card about-screen-card"><div className="about-heading"><div className="brand-mark"><BrandMark/></div><div><b>Open Web QA</b><small>Local desktop app · MIT License</small></div></div><p>Pages are opened in isolated Chromium sessions. Proxy connections use an upstream endpoint that you provide or a free public exit node; free exit nodes are untrusted third-party machines and can be unreliable.</p><div className="about-actions"><a className="text-button" href="https://opensource.org/license/mit" target="_blank" rel="noreferrer">Read the MIT License <ArrowUpRight size={12}/></a><button className="secondary-button" onClick={onBack}>Back to workspace</button></div></article>
   </>
 }
 
@@ -316,6 +316,7 @@ function App() {
     try {
       const res = await window.desktop.invoke('vpn:remove-exit-node', id)
       if (res.success) {
+        if (config.vpnExitNodeId === id) update('vpnExitNodeId', null)
         setExitNodeStatuses(current => { const next = { ...current }; delete next[id]; return next })
         setStatus('এক্সিট নোড অপসারিত হয়েছে।')
         void loadExitNodes()
@@ -332,6 +333,7 @@ function App() {
     try {
       const res = await window.desktop.invoke('vpn:select-exit-node', id)
       if (res.success) {
+        if (config.vpnExitNodeId !== id) update('vpnExitNodeId', id)
         const node = id ? (engineStatus?.exitNodes ?? []).find(n => n.id === id) : null
         setStatus(node ? `এক্সিট নোড সিলেক্ট করা হয়েছে: ${node.name} (${node.country})` : 'ডিরেক্ট মোডে সwitch করা হয়েছে।')
         void checkEngineStatus()
@@ -564,7 +566,7 @@ function App() {
 
                 <div style={{display: 'flex', gap: '8px', alignItems: 'center', marginBottom: '12px'}}>
                   <button className="secondary-button" onClick={checkAllExitNodes} disabled={checkingAllExitNodes || !engineStatus?.exitNodes?.length}><RefreshCw size={13}/> {checkingAllExitNodes ? 'সকল চেক করছে…' : `সকল এক্সিট নোড চেক করুন (${engineStatus?.exitNodes?.length ?? 0})`}</button>
-                  <span style={{fontSize: '12px', color: 'var(--muted, #94a3b8)'}}>প্রতিটি নোডে api.ipify.org-এ রিকুয়েস্ট পাঠিয়ে এক্সিট IP ও ল্যাটেন্সি যাচাই করা হবে।</span>
+                  <span style={{fontSize: '12px', color: 'var(--muted, #94a3b8)'}}>প্রতিটি নোডে icanhazip.com-এ রিকুয়েস্ট পাঠিয়ে এক্সিট IP ও ল্যাটেন্সি যাচাই করা হবে।</span>
                 </div>
 
                 {engineStatus?.exitNodes?.length ? (
@@ -617,7 +619,7 @@ function App() {
                   <p style={{fontSize: '12px', color: 'var(--muted, #94a3b8)', textAlign: 'center', padding: '20px 0'}}>কোন এক্সিট নোড যোগ করা নেই। উপরে একটি নোড যোগ করুন অথবা টেক্সট ফাইল ইমপোর্ট করুন।</p>
                 )}
 
-                <p style={{fontSize: '11px', color: 'var(--muted, #94a3b8)', marginTop: '10px', fontStyle: 'italic'}}>ব্রিজ স্টার্ট হলে সিলেক্ট করা এক্সিট নোডই আপস্ট্রিম হিসেবে ব্যবহার হবে। ব্রিজ স্টপ করলে ডিরেক্ট কানেকশনে ফিরে যাবে।</p>
+                <p style={{fontSize: '11px', color: 'var(--muted, #94a3b8)', marginTop: '10px', fontStyle: 'italic'}}>ব্রিজ স্টার্ট হলে সিলেক্ট করা এক্সিট নোডই আপস্ট্রিম হিসেবে ব্যবহার হবে। সিলেক্ট করা নোড নতুন রানের সব worker-ও এই exit node দিয়ে যাবে। ব্রিজ স্টপ করলে ডিরেক্ট কানেকশনে ফিরে যাবে।</p>
               </div>
 
               <div style={{background: 'rgba(255,255,255,0.03)', border: '1px solid rgba(255,255,255,0.06)', borderRadius: '12px', padding: '20px', display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: '16px'}}>
@@ -684,7 +686,7 @@ function App() {
                 {config.proxyProfiles.length > 0 && <p className="profile-note">{config.proxyProfiles.length} saved proxy profiles. Passwords are encrypted in local settings.</p>}
                 <div className="field worker-proxy-assignment"><label className="field-label" htmlFor="proxy-assignment">Worker proxy assignment</label><select id="proxy-assignment" value={config.proxyAssignment} onChange={e => update('proxyAssignment', e.target.value as RunConfig['proxyAssignment'])}><option value="rotate">Rotate through all saved proxies (shared pool)</option><option value="shared">Use the selected profile for all workers</option></select><small>{config.proxyAssignment === 'rotate' ? 'All workers share the saved proxy pool. Each page check takes the next proxy, so every saved proxy is used even with fewer workers (20 proxies, 10 workers: all 20 are used). A retry moves on to a different proxy.' : 'All workers will share the currently selected proxy endpoint.'} Your provider controls whether endpoints have distinct exit IPs.</small></div>
                 <label className="toggle-row"><span><b>Use an upstream proxy</b><small>Requires an endpoint from your proxy provider</small></span><input type="checkbox" checked={config.proxy.enabled} onChange={e => updateProxy('enabled', e.target.checked)}/></label>
-                {config.proxy.enabled && <><div className="field-row"><div className="field protocol"><label className="field-label">Protocol</label><select value={config.proxy.protocol} onChange={e => updateProxy('protocol', e.target.value as RunConfig['proxy']['protocol'])}><option value="http">HTTP</option><option value="https">HTTPS</option><option value="socks5">SOCKS5</option></select></div><div className="field flex-1"><label className="field-label">Proxy host</label><input className="plain-input" value={config.proxy.host} onChange={e => updateProxy('host', e.target.value)} placeholder="proxy.example.net"/></div><div className="field port"><label className="field-label">Port</label><input className="plain-input" type="number" value={config.proxy.port} onChange={e => updateProxy('port', Number(e.target.value))}/></div></div><div className="field-row"><div className="field flex-1"><label className="field-label">Username <span className="optional">Optional</span></label><input className="plain-input" value={config.proxy.username} onChange={e => updateProxy('username', e.target.value)}/></div><div className="field flex-1"><label className="field-label">Password <span className="optional">Optional</span></label><input className="plain-input" type="password" value={config.proxy.password} onChange={e => updateProxy('password', e.target.value)}/></div></div><div className="proxy-actions"><button className="secondary-button" onClick={() => void checkProxy()}><Activity size={14}/> Check endpoint</button><span>{proxyMessage || 'The app does not provide a proxy server.'}</span></div></>}
+                {config.proxy.enabled && <><div className="field-row"><div className="field protocol"><label className="field-label">Protocol</label><select value={config.proxy.protocol} onChange={e => updateProxy('protocol', e.target.value as RunConfig['proxy']['protocol'])}><option value="http">HTTP</option><option value="https">HTTPS</option><option value="socks5">SOCKS5</option></select></div><div className="field flex-1"><label className="field-label">Proxy host</label><input className="plain-input" value={config.proxy.host} onChange={e => updateProxy('host', e.target.value)} placeholder="proxy.example.net"/></div><div className="field port"><label className="field-label">Port</label><input className="plain-input" type="number" value={config.proxy.port} onChange={e => updateProxy('port', Number(e.target.value))}/></div></div><div className="field-row"><div className="field flex-1"><label className="field-label">Username <span className="optional">Optional</span></label><input className="plain-input" value={config.proxy.username} onChange={e => updateProxy('username', e.target.value)}/></div><div className="field flex-1"><label className="field-label">Password <span className="optional">Optional</span></label><input className="plain-input" type="password" value={config.proxy.password} onChange={e => updateProxy('password', e.target.value)}/></div></div><div className="proxy-actions"><button className="secondary-button" onClick={() => void checkProxy()}><Activity size={14}/> Check endpoint</button><span>{proxyMessage || 'Free exit nodes are third-party proxies; use the Internal Bridge tab to select one.'}</span></div></>}
               </div>}
               <div className="card-footer"><span><ShieldCheck size={14}/> Restricted targets are skipped</span><button className="text-button" onClick={() => setTab('settings')}>Safety details <ArrowUpRight size={13}/></button></div>
             </div>

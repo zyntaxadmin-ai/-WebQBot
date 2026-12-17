@@ -55,7 +55,8 @@ pnpm dist:win
 - Browser panes are clipped below the sticky app header while the native menu is hidden by default, preventing worker views from covering navigation during page scrolling. Press `Alt` to access the native menu.
 - Navigate the refreshed workspace from the labeled sidebar. The original Open Web QA vector mark is drawn in-app; browser actions, settings, reports, and navigation controls retain explicit actions and keyboard focus styling.
 - Rotate through all saved proxies as one shared pool: every worker draws from the same pool and each page check takes the next proxy, so 20 saved proxies are all used even with 10 workers (a retry moves on to a different proxy, and each check starts from a wiped session). Or explicitly use one selected endpoint for all workers. Distinct endpoints do not guarantee distinct exit IPs; that depends on the proxy provider.
-- The Internal Bridge always follows the profile selected in the app, shows the route it is really using, and has an option to refuse connections while no upstream is set instead of falling back to this computer's own IP.
+- The Internal Bridge (loopback only) can route local traffic through the selected proxy profile or through a selected free exit node (VPN-style). It shows the route it is really using and blocks connections while no upstream is set by default, instead of falling back to this computer's own IP. Selecting an exit node also routes new browser-check runs through that exit node.
+- Worker and proxy-check pages lock down `RTCPeerConnection`, `webkitRTCPeerConnection` and `WebTransport` in every frame (including iframes) so scripts cannot open non-proxied UDP/STUN paths that would reveal the real public IP.
 - Save local run preferences and encrypted proxy profile credentials.
 
 Each active worker has a labeled browser pane in the Live browser area. Panes use two columns and continue on new rows as needed; the page grows and scrolls vertically with the worker count. The number of panes reflects effective run concurrency, which may be lower than the requested worker count when there are fewer tasks or available system resources. Each worker keeps its own isolated browser session.
@@ -66,7 +67,9 @@ Obvious payment, purchase, subscription, account registration, transfer, and sub
 
 ## Proxy requirements
 
-Open Web QA includes no proxy server. Proxy support needs an upstream endpoint supplied by the user or a separate proxy provider/service. The app attempts to set the endpoint on the isolated Chromium session and reports connection failures. Proxy passwords in saved profiles are encrypted through the operating system's Electron `safeStorage` facility and are not stored as plaintext in settings.
+Open Web QA includes a local loopback-only Internal Proxy Bridge and a small pool of free public exit nodes, but it does not bundle a paid VPN/proxy service. Worker runs need an upstream endpoint supplied by the user or a free public exit node selected in the Internal Bridge tab. The app attempts to set the endpoint on the isolated Chromium session and reports connection failures. Proxy passwords in saved profiles are encrypted through the operating system's Electron `safeStorage` facility and are not stored as plaintext in settings.
+
+Free public exit nodes are third-party machines taken from public free-proxy lists. They can go offline or change exit IP at any time, may be rate-limited, and their stated country/city can be inaccurate. They can see the destination host/port and any unencrypted HTTP traffic passing through them (and can log or modify it). HTTPS traffic stays protected by the site's TLS certificate; do not send sensitive data over plain HTTP through a free exit node. Default exit nodes are re-verified before release, but always use the Test button to check the live exit IP before relying on one.
 
 ## Product policy
 

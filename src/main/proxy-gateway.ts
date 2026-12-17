@@ -110,11 +110,16 @@ export class ProxyBridge {
   // ---- Exit node management (VPN-style multi-exit bridge) ----
   addExitNode(node: ExitNode) {
     this.exitNodePool.set(node.id, { ...node, isHealthy: true })
+    // Editing the selected node must refresh the upstream endpoint as well.
+    if (this.currentExitNodeId === node.id) this.setCurrentExitNode(node.id)
   }
 
   removeExitNode(id: string) {
     this.exitNodePool.delete(id)
-    if (this.currentExitNodeId === id) this.currentExitNodeId = null
+    if (this.currentExitNodeId === id) {
+      this.currentExitNodeId = null
+      this.upstream = null
+    }
   }
 
   getExitNodes(): ExitNode[] {
@@ -148,14 +153,17 @@ export class ProxyBridge {
     if (!node) return { ok: false, latencyMs: null, ip: null }
     const start = Date.now()
     try {
-      const ip = await this.fetchThroughProxy({
+      const proxy: ProxyConfig = {
         enabled: true,
         protocol: node.protocol,
         host: node.host,
         port: node.port,
         username: node.username ?? '',
         password: node.password ?? ''
-      })
+      }
+      const ip = node.protocol === 'socks5'
+        ? await this.fetchThroughSocks5(proxy, 'icanhazip.com', 80)
+        : await this.fetchThroughProxy(proxy)
       const latencyMs = Date.now() - start
       const isHealthy = ip !== null
       const existing = this.exitNodePool.get(id)
@@ -371,7 +379,7 @@ export class ProxyBridge {
       const upstreamSocket = this.connectUpstream(up, () => {
         // Extra headers must come AFTER the request line; putting them first makes the proxy reject the request (400).
         const lines = head.replace(/\r\n\r\n$/, '').split('\r\n')
-        const headers = up.username ? lines.slice(1).filter(line => !/^Proxy-Authorization:/i.test(line)) : lines.slice(1)
+        const headers = lines.slice(1).filter(line => !/^Proxy-Authorization:/i.test(line))
         const extra: string[] = []
         if (up.username) extra.push(`Proxy-Authorization: Basic ${Buffer.from(`${up.username}:${up.password}`).toString('base64')}`)
         if (!headers.some(line => /^Host:/i.test(line))) extra.push(`Host: ${formatAuthority(target.host, target.port, target.port === 80 || target.port === 443)}`)
@@ -515,11 +523,13 @@ export class ProxyBridge {
   }
 
   getStatus(): BridgeStatus {
+    const current = this.getCurrentExitNode()
+    const redact = (node: ExitNode): ExitNode => ({ ...node, username: '', password: '' })
     return {
       active: this.isActive,
       host: this.host,
       port: this.port,
-      upstream: this.upstream ? { ...this.upstream, password: '' } : null,
+      upstream: this.upstream ? { ...this.upstream, username: '', password: '' } : null,
       upstreamLabel: this.upstream ? `${this.upstream.protocol.toUpperCase()} · ${formatAuthority(this.upstream.host, this.upstream.port)}` : 'Direct',
       stats: {
         connections: this.connections,
@@ -529,8 +539,8 @@ export class ProxyBridge {
         blocked: this.blocked
       },
       requireUpstream: this.requireUpstream,
-      exitNodes: [...this.exitNodePool.values()].map(n => ({ ...n, password: '' })),
-      currentExitNode: this.currentExitNodeId ? this.exitNodePool.get(this.currentExitNodeId) ?? null : null
+      exitNodes: [...this.exitNodePool.values()].map(redact),
+      currentExitNode: current ? redact(current) : null
     }
   }
 
@@ -539,24 +549,27 @@ export class ProxyBridge {
     const up = this.upstream
     if (!up) {
       // Direct mode: just check outbound internet.
-      const exitIp = await this.fetchThrough(null, 'api.ipify.org', 80)
-      return { ok: exitIp !== null, message: exitIp ? `Direct mode. Exit IP: ${exitIp}` : 'Direct mode: could not reach api.ipify.org.', latencyMs: exitIp ? Date.now() - start : null, exitIp }
+      const exitIp = await this.fetchDirect('icanhazip.com', 80)
+      return { ok: exitIp !== null, message: exitIp ? `Direct mode. Exit IP: ${exitIp}` : 'Direct mode: could not reach icanhazip.com.', latencyMs: exitIp ? Date.now() - start : null, exitIp }
     }
     if (up.protocol === 'socks5') {
-      const exitIp = await this.fetchThroughSocks5(up, 'api.ipify.org', 80)
-      return { ok: exitIp !== null, message: exitIp ? `SOCKS5 tunnel OK. Exit IP: ${exitIp}` : 'SOCKS5 tunnel could not reach api.ipify.org.', latencyMs: exitIp ? Date.now() - start : null, exitIp }
+      const exitIp = await this.fetchThroughSocks5(up, 'icanhazip.com', 80)
+      return { ok: exitIp !== null, message: exitIp ? `SOCKS5 tunnel OK. Exit IP: ${exitIp}` : 'SOCKS5 tunnel could not reach icanhazip.com.', latencyMs: exitIp ? Date.now() - start : null, exitIp }
     }
     // http/https proxy: GET with absolute-form URI through the proxy.
     const exitIp = await this.fetchThroughProxy(up)
     return { ok: exitIp !== null, message: exitIp ? `Connected. Exit IP: ${exitIp}` : `Proxy unreachable or refused the request.`, latencyMs: exitIp ? Date.now() - start : null, exitIp }
   }
 
-  private fetchThrough(up: ProxyConfig | null, host: string, port: number): Promise<string | null> {
+  private fetchDirect(host: string, port: number): Promise<string | null> {
     return new Promise(resolve => {
-      const req = http.request({ host, port, method: 'GET', path: '/', headers: { Host: host } }, res => {
+      const req = http.request({ host, port, method: 'GET', path: '/', headers: { Host: host, 'User-Agent': 'open-web-qa/bridge-test', Connection: 'close' } }, res => {
         let body = ''
         res.on('data', c => { body += c })
-        res.on('end', () => resolve(body.trim() || null))
+        res.on('end', () => {
+          const ip = body.trim()
+          resolve(res.statusCode === 200 && net.isIP(ip) ? ip : null)
+        })
       })
       req.on('error', () => resolve(null))
       req.setTimeout(8000, () => { req.destroy(); resolve(null) })
@@ -567,20 +580,24 @@ export class ProxyBridge {
   private fetchThroughProxy(up: ProxyConfig): Promise<string | null> {
     return new Promise(resolve => {
       const host = stripBrackets(up.host.trim())
-      const headers: Record<string, string> = { Host: 'api.ipify.org' }
+      const testHost = 'icanhazip.com'
+      const headers: Record<string, string> = { Host: testHost, 'User-Agent': 'open-web-qa/bridge-test', Connection: 'close' }
       if (up.username) headers['Proxy-Authorization'] = `Basic ${Buffer.from(`${up.username}:${up.password}`).toString('base64')}`
       const options: https.RequestOptions = {
         host,
         port: up.port,
         method: 'GET',
-        path: 'http://api.ipify.org/',
+        path: `http://${testHost}/`,
         headers,
         ...(up.protocol === 'https' ? { servername: net.isIP(host) ? undefined : host } : {})
       }
       const req = (up.protocol === 'https' ? https : http).request(options, res => {
         let body = ''
         res.on('data', c => { body += c })
-        res.on('end', () => resolve(res.statusCode === 200 ? body.trim() : null))
+        res.on('end', () => {
+          const ip = body.trim()
+          resolve(res.statusCode === 200 && net.isIP(ip) ? ip : null)
+        })
       })
       req.on('error', () => resolve(null))
       req.setTimeout(8000, () => { req.destroy(); resolve(null) })
@@ -595,54 +612,79 @@ export class ProxyBridge {
       })
       let stage: 'greeting' | 'auth' | 'request' | 'done' = 'greeting'
       let respBuf = Buffer.alloc(0)
-      let payload = ''
-      const timer = setTimeout(() => { s.destroy(); resolve(null) }, 10000)
+      let raw = ''
+      let finished = false
+      const finish = (value: string | null) => {
+        if (finished) return
+        finished = true
+        clearTimeout(timer)
+        try { s.destroy() } catch { /* already closed */ }
+        resolve(value)
+      }
+      const timer = setTimeout(() => finish(null), 10000)
       s.on('data', chunk => {
-        if (stage === 'done') { payload += chunk.toString('utf8'); return }
+        if (finished) return
+        if (stage === 'done') {
+          raw += chunk.toString('utf8')
+          if (raw.length > 65536) finish(null)
+          return
+        }
         respBuf = Buffer.concat([respBuf, chunk])
         try {
           if (stage === 'greeting' && respBuf.length >= 2) {
             if (respBuf[1] === 2 && up.username) {
-              const u = up.username, p = up.password ?? ''
+              const u = up.username
+              const p = up.password ?? ''
               s.write(Buffer.concat([Buffer.from([1, u.length]), Buffer.from(u), Buffer.from([p.length]), Buffer.from(p)]))
-              respBuf = Buffer.alloc(0); stage = 'auth'; return
+              respBuf = Buffer.alloc(0)
+              stage = 'auth'
+              return
             } else if (respBuf[1] === 0) {
               this.socksSendRequestTo(s, host, port)
-              respBuf = Buffer.alloc(0); stage = 'request'; return
+              respBuf = Buffer.alloc(0)
+              stage = 'request'
+              return
             }
             throw new Error('no acceptable socks auth')
           }
           if (stage === 'auth' && respBuf.length >= 2) {
             if (respBuf[1] !== 0) throw new Error('socks auth rejected')
             this.socksSendRequestTo(s, host, port)
-            respBuf = Buffer.alloc(0); stage = 'request'; return
+            respBuf = Buffer.alloc(0)
+            stage = 'request'
+            return
           }
           if (stage === 'request') {
-            if (respBuf.length < 4) return
+            if (respBuf.length < 5) return
             const rep = respBuf[1]
             const atyp = respBuf[3]
-            let addrLen = -1
-            if (atyp === 1) addrLen = 6
-            else if (atyp === 3) {
-              if (respBuf.length < 5) return
-              addrLen = 1 + respBuf[4] + 2
-            }
-            else if (atyp === 4) addrLen = 18
-            const total = 4 + addrLen
-            if (addrLen < 0 || respBuf.length < total) return
-            if (rep === 0) {
-              respBuf = respBuf.subarray(total)
-              stage = 'done'
-              if (respBuf.length) payload += respBuf.toString('utf8')
-              s.write(`GET / HTTP/1.1\r\nHost: ${host}\r\nUser-Agent: open-web-qa/bridge-test\r\nConnection: close\r\n\r\n`)
-              return
-            }
-            throw new Error('socks connect rejected')
+            let total = -1
+            if (atyp === 1) total = 4 + 4 + 2
+            else if (atyp === 3) total = 4 + 1 + respBuf[4] + 2
+            else if (atyp === 4) total = 4 + 16 + 2
+            if (total < 0 || respBuf.length < total) return
+            if (rep !== 0) throw new Error('socks connect rejected')
+            const leftover = respBuf.subarray(total)
+            respBuf = Buffer.alloc(0)
+            stage = 'done'
+            if (leftover.length) raw += leftover.toString('utf8')
+            s.write(`GET / HTTP/1.1\r\nHost: ${host}\r\nUser-Agent: open-web-qa/bridge-test\r\nAccept: */*\r\nConnection: close\r\n\r\n`)
+            return
           }
-        } catch { s.destroy(); clearTimeout(timer); resolve(null); return }
+        } catch {
+          finish(null)
+        }
       })
-      s.on('error', () => { clearTimeout(timer); resolve(null) })
-      s.on('close', () => { clearTimeout(timer); resolve(payload.trim() || null) })
+      s.on('error', () => finish(null))
+      s.on('close', () => {
+        if (finished) return
+        const headerEnd = raw.indexOf('\r\n\r\n')
+        if (headerEnd === -1) return finish(null)
+        const statusLine = raw.slice(0, raw.indexOf('\r\n'))
+        if (!/^HTTP\/1\.[01] 200\b/.test(statusLine)) return finish(null)
+        const ip = raw.slice(headerEnd + 4).trim()
+        finish(net.isIP(ip) ? ip : null)
+      })
     })
   }
 

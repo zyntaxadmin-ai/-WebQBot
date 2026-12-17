@@ -285,7 +285,9 @@ async function createBrowser(config: RunConfig, worker: number, url: string, pro
     void recordNetworkRequest(details.url, bytes)
   })
   ses.webRequest.onErrorOccurred(trafficFilter, details => onRequestError?.(details.url, details.error, details.resourceType, details.fromCache))
-  const view = new WebContentsView({ webPreferences: { session: ses, contextIsolation: true, sandbox: true, nodeIntegration: false, javascript: true } })
+  // nodeIntegrationInSubFrames loads the guard preload in every frame (including about:srcdoc / data: iframes);
+  // contextIsolation is off only for this isolated worker view so the preload can lock down the page's real window.
+  const view = new WebContentsView({ webPreferences: { session: ses, preload: join(__dirname, '../preload/worker-guard.cjs'), contextIsolation: false, sandbox: true, nodeIntegration: false, nodeIntegrationInSubFrames: true, javascript: true } })
   // One consistent platform-matched User-Agent per page check, applied to both the HTTP header and navigator.userAgent.
   view.webContents.setUserAgent(userAgentForPlatform())
   browsers.set(worker, view)
@@ -448,16 +450,27 @@ function exploreScript(seconds: number, scrollChance: number, clickChance: numbe
 async function run(config: RunConfig) {
   await ensureAnalyticsLoaded()
   const token = ++runToken; paused = false
+  const vpnNode = config.vpnExitNodeId ? exitNodeStore.find(node => node.id === config.vpnExitNodeId) ?? null : null
+  if (config.vpnExitNodeId && !vpnNode) {
+    state('error', 'The selected VPN exit node is no longer available. Choose another exit node or turn VPN routing off.')
+    return
+  }
   const urls = [config.url, ...config.urls].map(safeUrl)
   const total = urls.length * config.cycles
   if (!Number.isSafeInteger(total)) { state('error', 'The URL and cycle combination is too large to represent safely.'); return }
   const hardwareWorkers = Math.max(1, Math.min(availableParallelism(), Math.floor(totalmem() / (512 * 1024 * 1024))))
   const concurrency = Math.max(1, Math.min(config.workers, hardwareWorkers, total))
-  const proxyPool = buildProxyPool(config)
+  const vpnProxy: ProxyConfig | null = vpnNode ? { enabled: true, protocol: vpnNode.protocol, host: vpnNode.host, port: vpnNode.port, username: vpnNode.username ?? '', password: vpnNode.password ?? '' } : null
+  const proxyPool = vpnProxy ? [vpnProxy] : buildProxyPool(config)
+  const proxyEnabled = proxyPool.some(proxy => proxy.enabled)
   const directProxy: ProxyConfig = { ...config.proxy, enabled: false }
   const proxyFor = (taskIndex: number, attempt: number): ProxyConfig => proxyPool.length ? proxyPool[(taskIndex + attempt) % proxyPool.length] : directProxy
-  if (!config.proxy.enabled && config.proxyProfiles.length > 0) {
+  if (!proxyEnabled && config.proxyProfiles.length > 0) {
     log('warning', `The upstream proxy switch is OFF: all ${total} checks will connect directly from this computer's own IP, even though ${config.proxyProfiles.length} proxy profiles are saved. Turn on "Use an upstream proxy" to rotate through them.`)
+  }
+  if (vpnNode) {
+    log('info', `VPN exit node active: ${vpnNode.name} (${vpnNode.country}${vpnNode.city ? ` · ${vpnNode.city}` : ''}) — all ${total} checks route through ${vpnNode.protocol.toUpperCase()} ${vpnNode.host}:${vpnNode.port}.`)
+    if (config.proxy.enabled) log('warning', 'Both an upstream proxy and a VPN exit node are selected; the VPN exit node takes priority for this run.')
   }
 
   // ---- Build job queue (one job per url x cycle) ----
@@ -503,7 +516,7 @@ async function run(config: RunConfig) {
   workerSnapshots.forEach((_, workerId) => publishWorker(workerId))
   await publishAnalytics()
   log('info', `Queued ${jobs.length} page checks across ${urls.length} URL${urls.length === 1 ? '' : 's'}; using ${concurrency} worker${concurrency === 1 ? '' : 's'} with bounded queue + backpressure.`)
-  if (config.proxy.enabled) log('info', proxyPool.length > 1 ? `Using a shared pool of ${proxyPool.length} proxies across ${concurrency} worker${concurrency === 1 ? '' : 's'}; each page check takes the next proxy in the pool.` : `Using one proxy (${describeProxy(proxyPool[0])}) for all ${concurrency} worker${concurrency === 1 ? '' : 's'}.`)
+  if (proxyEnabled) log('info', proxyPool.length > 1 ? `Using a shared pool of ${proxyPool.length} proxies across ${concurrency} worker${concurrency === 1 ? '' : 's'}; each page check takes the next proxy in the pool.` : `Using one proxy (${describeProxy(proxyPool[0])}) for all ${concurrency} worker${concurrency === 1 ? '' : 's'}.`)
 
   const clickScript = `(() => { const s = ${JSON.stringify(config.selector)}; const t = ${JSON.stringify(config.targetText)}.toLowerCase(); const protectedPattern = /\\b(pay|payment|purchase|checkout|subscribe|register|submit|confirm order|place order|donate|transfer)\\b/i; const nodes = s ? Array.from(document.querySelectorAll(s)) : Array.from(document.querySelectorAll('button, a, input[type=button], input[type=submit], [role=button], details > summary')); const el = nodes.find(node => { const label = (node.innerText || node.getAttribute('aria-label') || node.value || '').trim(); const safe = node.matches('[data-qa-safe="true"]') || node.matches('details > summary'); return !node.disabled && (!t || label.toLowerCase().includes(t)) && (safe || !protectedPattern.test(label)); }); if (!el) return { clicked: false, reason: 'Target changed or became unsafe.' }; el.click(); return { clicked: true } })()`
 
@@ -599,7 +612,7 @@ async function run(config: RunConfig) {
       return { outcome: 'success', checkPassed: true, durationMs: Date.now() - startedAt }
     } catch (error) {
       if (token !== runToken) throw new Error('Run stopped.')
-      const message = describeWorkerError(error, config.proxy.enabled)
+      const message = describeWorkerError(error, proxyEnabled)
       let outcome: WorkerJobOutcome = 'browser_crash'
       if (/timeout|timed out|-101/i.test(message)) outcome = 'timeout'
       else if (/ERR_TUNNEL_CONNECTION_FAILED|ERR_PROXY_CONNECTION_FAILED|ERR_PROXY_AUTH_REQUESTED|-111|-130|-127/i.test(message)) outcome = 'launch_error'
@@ -709,7 +722,7 @@ async function run(config: RunConfig) {
         view = await createBrowser(config, workerId, job.url, proxyForWorker(workerId, job.attempt), workerSession, onRequestError)
         viewForWorker.set(workerId, view)
       } catch (error) {
-        const message = describeWorkerError(error, config.proxy.enabled)
+        const message = describeWorkerError(error, proxyEnabled)
         publishResult(workerId, job, { outcome: 'launch_error', checkPassed: false, error: message, durationMs: 0, proxyUsed: describeProxy(proxyForWorker(workerId, job.attempt)) })
         closeWorkerView(workerId)
         continue
@@ -830,6 +843,8 @@ function createWindow() {
       }
       return { success: true }
     } catch (error) {
+      // A failed listen must not leave a half-configured bridge behind: the UI would otherwise skip the next Start.
+      if (bridge && !bridge.getStatus().active) { bridge.stop(); bridge = null }
       return { success: false, error: error instanceof Error ? error.message : 'Unknown' }
     }
   })
@@ -837,7 +852,11 @@ function createWindow() {
   ipcMain.handle('internal:bridge-set-upstream', async (event, upstream) => {
     assertAppSender(event.sender)
     pendingUpstream = upstream ? proxySchema.parse(upstream) : null
-    if (bridge) bridge.setUpstream(pendingUpstream)
+    if (bridge) {
+      // A selected VPN exit node takes priority over the profile route; clearing the exit node falls back here.
+      if (currentExitNodeId && exitNodeStore.some(node => node.id === currentExitNodeId)) bridge.setCurrentExitNode(currentExitNodeId)
+      else bridge.setUpstream(pendingUpstream)
+    }
     return { success: true }
   })
 
@@ -864,8 +883,14 @@ function createWindow() {
     assertAppSender(event.sender)
     const index = exitNodeStore.findIndex(n => n.id === id)
     if (index >= 0) exitNodeStore.splice(index, 1)
-    if (currentExitNodeId === id) currentExitNodeId = null
-    if (bridge) bridge.removeExitNode(id as string)
+    const wasCurrent = currentExitNodeId === id
+    if (wasCurrent) currentExitNodeId = null
+    if (bridge) {
+      bridge.removeExitNode(id as string)
+      // The bridge clears its upstream when the selected exit node is removed; fall back to the saved profile
+      // route if one is set, otherwise requireUpstream keeps blocking instead of leaking the direct IP.
+      if (wasCurrent && pendingUpstream) bridge.setUpstream(pendingUpstream)
+    }
     return { success: true }
   })
 
@@ -907,21 +932,21 @@ function createWindow() {
   })
 
 
-// Free public exit nodes (examples). These come from public free-proxy lists and may
-// go offline at any time — users can import their own list or add nodes manually.
+// Free public exit nodes verified live (stable exit IP on HTTP GET and HTTPS CONNECT, no direct-IP header leak).
+// These come from public free-proxy lists and may go offline at any time — users can import their own list or add nodes.
 const DEFAULT_EXIT_NODES: ExitNode[] = [
-  { id: 'exit-us-1', name: 'US - Free Proxy 1', country: 'United States', city: 'New York', host: '104.238.159.165', port: 80, protocol: 'http', isHealthy: true },
-  { id: 'exit-de-1', name: 'DE - Free Proxy 1', country: 'Germany', city: 'Berlin', host: '51.158.114.237', port: 3128, protocol: 'http', isHealthy: true },
-  { id: 'exit-gb-1', name: 'GB - Free Proxy 1', country: 'United Kingdom', city: 'London', host: '51.89.193.141', port: 8080, protocol: 'http', isHealthy: true },
-  { id: 'exit-sg-1', name: 'SG - Free Proxy 1', country: 'Singapore', city: 'Singapore', host: '103.149.206.25', port: 8080, protocol: 'http', isHealthy: true },
-  { id: 'exit-jp-1', name: 'JP - Free Proxy 1', country: 'Japan', city: 'Tokyo', host: '133.130.113.118', port: 3128, protocol: 'http', isHealthy: true },
+  { id: 'exit-in-1', name: 'IN - Free Proxy 1', country: 'India', city: 'Chennai', host: '20.235.56.94', port: 8080, protocol: 'http', ip: '20.235.56.94', isHealthy: true },
+  { id: 'exit-nl-1', name: 'NL - Free Proxy 1', country: 'Netherlands', city: 'Utrecht', host: '145.220.227.13', port: 3128, protocol: 'http', ip: '145.220.183.29', isHealthy: true },
+  { id: 'exit-us-1', name: 'US - Free Proxy 1', country: 'United States', city: 'Richmond', host: '46.70.177.130', port: 6455, protocol: 'http', ip: '64.112.185.222', isHealthy: true },
+  { id: 'exit-cm-1', name: 'CM - Free Proxy 1', country: 'Cameroon', city: 'Garoua', host: '102.244.78.61', port: 8090, protocol: 'http', ip: '102.244.78.57', isHealthy: true },
+  { id: 'exit-us-2', name: 'US - Free Proxy 2', country: 'United States', city: 'Boydton', host: '20.98.234.24', port: 8080, protocol: 'http', ip: '20.98.234.24', isHealthy: true },
 ]
 
 // Module-level exit node store so exit nodes can be managed while the bridge is
 // stopped; every new ProxyBridge instance is seeded from this store.
 const exitNodeStore: ExitNode[] = DEFAULT_EXIT_NODES.map(node => ({ ...node }))
 let currentExitNodeId: string | null = null
-function sanitizeExitNode(node: ExitNode): ExitNode { return { ...node, password: '' } }
+function sanitizeExitNode(node: ExitNode): ExitNode { return { ...node, username: '', password: '' } }
 function currentExitNode(): ExitNode | null { return currentExitNodeId ? exitNodeStore.find(n => n.id === currentExitNodeId) ?? null : null }
 function syncStoreFromBridge(b: ProxyBridge) {
   const live = new Map(b.getExitNodes().map(n => [n.id, n]))
@@ -997,8 +1022,8 @@ app.whenReady().then(() => {
     let view: WebContentsView | undefined
     let repeatedAuthChallenge = false
     try {
-      await ses.setProxy({ proxyRules: `${proxy.protocol === 'socks5' ? 'socks5' : proxy.protocol}://${proxy.host}:${proxy.port}` })
-      view = new WebContentsView({ webPreferences: { session: ses, contextIsolation: true, sandbox: true, nodeIntegration: false } })
+      await ses.setProxy({ proxyRules: `${proxy.protocol === 'socks5' ? 'socks5' : proxy.protocol}://${proxy.host}:${proxy.port}`, proxyBypassRules: '<-loopback>' })
+      view = new WebContentsView({ webPreferences: { session: ses, preload: join(__dirname, '../preload/worker-guard.cjs'), contextIsolation: false, sandbox: true, nodeIntegration: false, nodeIntegrationInSubFrames: true } })
       ses.setPermissionRequestHandler((_contents, _permission, callback) => callback(false))
       ses.setPermissionCheckHandler(() => false)
       view.webContents.on('login', (loginEvent, _details, authInfo, callback) => {
