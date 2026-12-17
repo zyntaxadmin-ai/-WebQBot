@@ -92,6 +92,8 @@ export class ProxyBridge {
   // VPN / exit node support
   private exitNodePool: Map<string, ExitNode> = new Map()
   private currentExitNodeId: string | null = null
+  // Track source origins for stats
+  private sourceStats: Map<string, { total: number; healthy: number }> = new Map()
 
   constructor(port: number = 8899, host: string = '127.0.0.1') {
     this.host = host
@@ -522,7 +524,135 @@ export class ProxyBridge {
     this.activeSockets.clear()
   }
 
-  getStatus(): BridgeStatus {
+  // ---- VPN Exit Node Management ----
+
+  addExitNode(node: ExitNode) {
+    this.exitNodePool.set(node.id, { ...node, isHealthy: true })
+    // Editing the selected node must refresh the upstream endpoint as well.
+    if (this.currentExitNodeId === node.id) this.setCurrentExitNode(node.id)
+    // Track source stats
+    const existing = this.sourceStats.get(node.source) ?? { total: 0, healthy: 0 }
+    this.sourceStats.set(node.source, { total: existing.total + 1, healthy: existing.healthy + (node.isHealthy ? 1 : 0) })
+  }
+
+  removeExitNode(id: string) {
+    const node = this.exitNodePool.get(id)
+    if (node) {
+      this.sourceStats.set(node.source, {
+        total: Math.max(0, this.sourceStats.get(node.source)?.total - 1 ?? 0),
+        healthy: Math.max(0, this.sourceStats.get(node.source)?.healthy - (node.isHealthy ? 1 : 0) ?? 0)
+      })
+    }
+    this.exitNodePool.delete(id)
+    if (this.currentExitNodeId === id) {
+      this.currentExitNodeId = null
+      this.upstream = null
+    }
+  }
+
+  getExitNodes(): ExitNode[] {
+    return [...this.exitNodePool.values()]
+  }
+
+  setCurrentExitNode(id: string | null) {
+    const node = id ? this.exitNodePool.get(id) : null
+    if (node) {
+      this.currentExitNodeId = id
+      this.upstream = {
+        enabled: true,
+        protocol: node.protocol,
+        host: node.host,
+        port: node.port,
+        username: node.username ?? '',
+        password: node.password ?? ''
+      }
+    } else {
+      this.currentExitNodeId = null
+      this.upstream = null
+    }
+  }
+
+  getCurrentExitNode(): ExitNode | null {
+    return this.currentExitNodeId ? this.exitNodePool.get(this.currentExitNodeId) ?? null : null
+  }
+
+  async testExitNode(id: string): Promise<{ ok: boolean; latencyMs: number | null; ip: string | null; message?: string }> {
+    const node = this.exitNodePool.get(id)
+    if (!node) return { ok: false, latencyMs: null, ip: null, message: 'Exit node not found.' }
+    const start = Date.now()
+    try {
+      const proxy: ProxyConfig = {
+        enabled: true,
+        protocol: node.protocol,
+        host: node.host,
+        port: node.port,
+        username: node.username ?? '',
+        password: node.password ?? ''
+      }
+      let ip: string | null = null
+      let success = false
+      let message = ''
+      // Test based on protocol
+      if (node.protocol === 'socks5') {
+        ip = await this.fetchThroughSocks5(proxy, 'icanhazip.com', 80)
+        success = ip !== null
+        message = success ? 'SOCKS5 tunnel OK' : 'SOCKS5 tunnel failed'
+      } else {
+        ip = await this.fetchThroughProxy(proxy)
+        success = ip !== null
+        message = success ? 'Connected through proxy' : 'Proxy unreachable'
+      }
+      const latencyMs = Date.now() - start
+      const isHealthy = ip !== null
+      // Update node health in pool
+      const existing = this.exitNodePool.get(id)
+      if (existing) {
+        existing.latencyMs = latencyMs
+        existing.lastChecked = Date.now()
+        existing.isHealthy = isHealthy
+        existing.ip = ip ?? undefined
+        this.exitNodePool.set(id, existing)
+        // Update source stats
+        this.sourceStats.set(node.source, {
+          total: this.sourceStats.get(node.source)?.total ?? 0,
+          healthy: isHealthy ? (this.sourceStats.get(node.source)?.healthy ?? 0) + 1 : Math.max(0, (this.sourceStats.get(node.source)?.healthy ?? 0) - 1)
+        })
+      }
+      return { ok: success, latencyMs, ip, message }
+    } catch (err) {
+      const existing = this.exitNodePool.get(id)
+      if (existing) {
+        existing.latencyMs = undefined
+        existing.lastChecked = Date.now()
+        existing.isHealthy = false
+        existing.ip = undefined
+        this.exitNodePool.set(id, existing)
+        this.sourceStats.set(node.source, {
+          total: this.sourceStats.get(node.source)?.total ?? 0,
+          healthy: Math.max(0, (this.sourceStats.get(node.source)?.healthy ?? 0) - 1)
+        })
+      }
+      const msg = err instanceof Error ? err.message : 'Unknown error'
+      return { ok: false, latencyMs: null, ip: null, message: msg }
+    }
+  }
+
+  async healthCheckAll(): Promise<{ id: string; ok: boolean; latencyMs: number | null; ip: string | null; message?: string }[]> {
+    const results: Array<{ id: string; ok: boolean; latencyMs: number | null; ip: string | null; message?: string }> = []
+    for (const [id] of this.exitNodePool) {
+      const result = await this.testExitNode(id)
+      results.push({ id, ok: result.ok, latencyMs: result.latencyMs, ip: result.ip, message: result.message })
+    }
+    return results
+  }
+
+  getSourceStats(): Map<string, { total: number; healthy: number }> {
+    return new Map([...this.sourceStats])
+  }
+
+  // ---- End VPN Exit Node Management ----
+
+  async testUpstream(): Promise<{ ok: boolean; message: string; latencyMs: number | null; exitIp: string | null }> {
     const current = this.getCurrentExitNode()
     const redact = (node: ExitNode): ExitNode => ({ ...node, username: '', password: '' })
     return {

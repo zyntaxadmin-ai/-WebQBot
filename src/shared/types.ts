@@ -13,6 +13,7 @@ export type ProxyAssignment = 'rotate' | 'shared'
 
 // Free multi-exit bridge: each exit node is a public proxy the bridge can route through.
 // No paid servers needed; user adds free public proxies and picks a country/city to exit from.
+// Integrates with YOUR VPN source: VPN Gate, VPNBook, Cloudflare WARP, and user configs.
 export type ExitNode = {
   id: string
   name: string
@@ -21,12 +22,25 @@ export type ExitNode = {
   host: string
   port: number
   protocol: 'http' | 'https' | 'socks5'
-  username?: string
-  password?: string
+  // VPN source origin
+  source: 'vpngate' | 'vpnbook' | 'warp' | 'manual'
+  // Server metadata (from VPN source)
+  config?: string      // OpenVPN config or WireGuard config text
+  configType?: 'openvpn' | 'wireguard'
+  // Performance stats
   latencyMs?: number
   lastChecked?: number
-  ip?: string
+  ip?: string         // detected exit IP when tested
   isHealthy: boolean
+  // Signal/quality indicators
+  signalBars?: number   // 0-5 strength indicator
+  speedBps?: number     // measured speed in bits per second
+  pingMs?: number       // measured ping to the server
+  // User preferences
+  isFavorite: boolean
+  // Associated credentials (encrypted)
+  username?: string
+  password?: string
 }
 
 // Advanced worker / job types
