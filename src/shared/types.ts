@@ -21,7 +21,7 @@ export type ExitNode = {
   city: string
   host: string
   port: number
-  protocol: 'http' | 'https' | 'socks5'
+  protocol: 'http' | 'https' | 'socks5' | 'wireguard'
   // VPN source origin
   source: 'vpngate' | 'vpnbook' | 'warp' | 'manual'
   // Server metadata (from VPN source)
