@@ -180,6 +180,13 @@ export class ProxyBridge {
         socket.end('HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n')
         return
       }
+      if (up && up.protocol !== 'http' && up.protocol !== 'https' && up.protocol !== 'socks5') {
+        // Fail closed: an upstream the bridge cannot speak (e.g. WireGuard) must never fall through to a direct connection.
+        this.blocked += 1
+        console.warn(`[ProxyBridge] Refused ${target.host}:${target.port}: upstream protocol "${up.protocol}" is not supported.`)
+        socket.end('HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n')
+        return
+      }
       if (up && (up.protocol === 'http' || up.protocol === 'https')) {
         this.handleHttpTunnel(socket, up, target, head, remainder, bindRemote)
       } else if (up && up.protocol === 'socks5') {
@@ -490,6 +497,7 @@ export class ProxyBridge {
   async testExitNode(id: string): Promise<{ ok: boolean; latencyMs: number | null; ip: string | null; message?: string }> {
     const node = this.exitNodePool.get(id)
     if (!node) return { ok: false, latencyMs: null, ip: null, message: 'Exit node not found.' }
+    if (node.protocol === 'wireguard') return { ok: false, latencyMs: null, ip: null, message: 'WireGuard exit nodes are not supported by the bridge yet.' }
     const start = Date.now()
     try {
       const proxy: ProxyConfig = {

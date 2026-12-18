@@ -8,6 +8,12 @@ export type ExitNodeInput = { name: string; country: string; city: string; host:
 export type BridgeTestResult = { state: 'idle' | 'testing' | 'ok' | 'failed'; message: string }
 
 const STATE_LABEL: Record<ExitNodeStatus['state'], string> = { unchecked: 'Not tested', checking: 'Probing', working: 'Live', failed: 'Failed' }
+const UNSUPPORTED_HINT = 'WireGuard exit nodes cannot be used by the bridge yet. Use an HTTP, HTTPS, or SOCKS5 node.'
+
+// The bridge can only tunnel through HTTP, HTTPS, and SOCKS5 endpoints that have a host and port.
+function isUnsupportedNode(node: ExitNode) {
+  return node.protocol === 'wireguard' || !node.host || !node.port
+}
 
 function ExitStateIcon({ state }: { state: ExitNodeStatus['state'] }) {
   if (state === 'working') return <Check size={13}/>
@@ -134,6 +140,7 @@ export function BridgeScreen({
         {nodes.length ? <div className="exit-list">{nodes.map((node: ExitNode) => {
           const status = exitNodeStatuses[node.id] ?? { state: 'unchecked' as const, message: 'Not checked this session' }
           const isCurrent = currentId === node.id
+          const unsupported = isUnsupportedNode(node)
           const busy = checkingAllExitNodes || status.state === 'checking'
           return <article className={`exit-row${isCurrent ? ' is-current' : ''}`} key={node.id}>
             <div className="exit-row-main">
@@ -142,10 +149,10 @@ export function BridgeScreen({
                 <div className="exit-name"><b>{node.name}</b><small>{[node.country, node.city].filter(Boolean).join(' · ') || 'Region not set'}</small></div>
               </div>
               <div className="exit-actions">
-                <button type="button" className={`mini-button${isCurrent ? ' is-active' : ''}`} onClick={() => onSelectExitNode(isCurrent ? null : node.id)} disabled={checkingAllExitNodes} title={isCurrent ? 'Clear this exit node' : `Route the bridge and new runs through ${node.name}`}>
+                <button type="button" className={`mini-button${isCurrent ? ' is-active' : ''}`} onClick={() => onSelectExitNode(isCurrent ? null : node.id)} disabled={checkingAllExitNodes || (unsupported && !isCurrent)} title={unsupported && !isCurrent ? UNSUPPORTED_HINT : isCurrent ? 'Clear this exit node' : `Route the bridge and new runs through ${node.name}`}>
                   {isCurrent ? <Check size={13}/> : <Play size={13}/>} {isCurrent ? 'Active' : 'Select'}
                 </button>
-                <button type="button" className="mini-button" onClick={() => onTestExitNode(node.id)} disabled={busy} title={`Test ${node.name} and read its exit IP`}>
+                <button type="button" className="mini-button" onClick={() => onTestExitNode(node.id)} disabled={busy || unsupported} title={unsupported ? UNSUPPORTED_HINT : `Test ${node.name} and read its exit IP`}>
                   <Activity size={13}/> Test
                 </button>
                 <button type="button" className="icon-button danger" onClick={() => onRemoveExitNode(node.id)} disabled={checkingAllExitNodes} title={`Remove ${node.name}`} aria-label={`Remove ${node.name}`}><Trash2 size={15}/></button>
@@ -153,7 +160,9 @@ export function BridgeScreen({
             </div>
             <div className="exit-row-meta">
               <div><span>Endpoint</span><code>{node.protocol.toUpperCase()} · {node.host}:{node.port}</code></div>
-              <div><span>Health</span><span className={`status-chip ${status.state}`}><ExitStateIcon state={status.state}/>{STATE_LABEL[status.state]}{status.state === 'working' && status.latencyMs != null ? ` · ${status.latencyMs} ms` : ''}</span></div>
+              <div><span>Health</span>{unsupported
+                ? <span className="status-chip unchecked" title={UNSUPPORTED_HINT}><X size={13}/>Unsupported</span>
+                : <span className={`status-chip ${status.state}`} title={status.state === 'failed' ? status.message : undefined}><ExitStateIcon state={status.state}/>{STATE_LABEL[status.state]}{status.state === 'working' && status.latencyMs != null ? ` · ${status.latencyMs} ms` : ''}</span>}</div>
               <div><span>Exit IP</span><code>{status.ip || node.ip || '—'}</code></div>
             </div>
           </article>

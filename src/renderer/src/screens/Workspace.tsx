@@ -1,7 +1,7 @@
 import type { RefObject } from 'react'
 import { Activity, ArrowRight, ArrowUpRight, Clock3, Download, Globe2, Layers3, LockKeyhole, Network, Pause, Play, RefreshCw, Search, ShieldCheck, Square, Upload, Users, WifiOff } from 'lucide-react'
 import type { ExitNode, LogEntry, ProxyProfile, RunConfig, WorkerSnapshot } from '../../../shared/types'
-import { CheckOption, PageHead, SwitchRow } from '../ui'
+import { CheckOption, NumberInput, PageHead, SwitchRow } from '../ui'
 import type { BridgeInfo } from '../ui'
 
 type WorkspaceTab = 'workflow' | 'advanced' | 'proxy'
@@ -84,14 +84,14 @@ export function Workspace({
 
           <div className="form-grid fields-target">
             <div className="field"><label className="field-label" htmlFor="target">Target button text</label><div className="input-wrap"><Search size={15}/><input id="target" value={config.targetText} onChange={event => update('targetText', event.target.value)} placeholder="e.g. Download"/></div></div>
-            <div className="field"><label className="field-label" htmlFor="wait">Wait before check</label><div className="input-wrap"><Clock3 size={15}/><input id="wait" type="number" min="0" value={config.waitSeconds} onChange={event => update('waitSeconds', Math.max(0, Number(event.target.value)))}/><span className="unit">sec</span></div></div>
+            <div className="field"><label className="field-label" htmlFor="wait">Wait before check</label><div className="input-wrap"><Clock3 size={15}/><NumberInput id="wait" min={0} value={config.waitSeconds} onValueChange={value => update('waitSeconds', value)}/><span className="unit">sec</span></div></div>
           </div>
 
           <div className="form-grid fields-four">
             <div className="field"><label className="field-label" htmlFor="selector">CSS selector <span className="optional">Optional</span></label><input id="selector" className="plain-input" value={config.selector} onChange={event => update('selector', event.target.value)} placeholder="button[data-testid]"/></div>
-            <div className="field"><label className="field-label" htmlFor="cycles">Cycles</label><div className="input-wrap"><RefreshCw size={14}/><input id="cycles" type="number" min="1" value={config.cycles} onChange={event => update('cycles', Math.max(1, Number(event.target.value)))}/></div></div>
-            <div className="field"><label className="field-label" htmlFor="retries">Retries</label><div className="input-wrap"><RefreshCw size={14}/><input id="retries" type="number" min="0" value={config.retries} onChange={event => update('retries', Math.max(0, Number(event.target.value)))}/></div></div>
-            <div className="field"><label className="field-label" htmlFor="workers">Workers</label><div className="input-wrap"><Layers3 size={14}/><input id="workers" type="number" min="1" value={config.workers} onChange={event => update('workers', Math.max(1, Number(event.target.value)))}/></div></div>
+            <div className="field"><label className="field-label" htmlFor="cycles">Cycles</label><div className="input-wrap"><RefreshCw size={14}/><NumberInput id="cycles" min={1} value={config.cycles} onValueChange={value => update('cycles', value)}/></div></div>
+            <div className="field"><label className="field-label" htmlFor="retries">Retries</label><div className="input-wrap"><RefreshCw size={14}/><NumberInput id="retries" min={0} value={config.retries} onValueChange={value => update('retries', value)}/></div></div>
+            <div className="field"><label className="field-label" htmlFor="workers">Workers</label><div className="input-wrap"><Layers3 size={14}/><NumberInput id="workers" min={1} value={config.workers} onValueChange={value => update('workers', value)}/></div></div>
           </div>
 
           <div className="tabs-row">
@@ -125,17 +125,17 @@ export function Workspace({
               <div className="panel-group-title">Random exploration</div>
               <SwitchRow checked={config.exploreMode} onChange={checked => update('exploreMode', checked)} label="Random exploration mode" description="Worker randomly scrolls and clicks for the exploration time."/>
               <div className="form-grid fields-three">
-                <div className="field"><label className="field-label" htmlFor="explore-seconds">Explore seconds</label><div className="input-wrap"><input id="explore-seconds" type="number" min="0" value={config.exploreSeconds} onChange={event => update('exploreSeconds', Math.max(0, Number(event.target.value)))}/><span className="unit">sec</span></div></div>
-                <div className="field"><label className="field-label" htmlFor="scroll-chance">Scroll chance</label><div className="input-wrap"><input id="scroll-chance" type="number" min="0" max="100" value={config.scrollChance} onChange={event => update('scrollChance', Math.max(0, Math.min(100, Number(event.target.value))))}/><span className="unit">%</span></div></div>
-                <div className="field"><label className="field-label" htmlFor="click-chance">Click chance</label><div className="input-wrap"><input id="click-chance" type="number" min="0" max="100" value={config.clickChance} onChange={event => update('clickChance', Math.max(0, Math.min(100, Number(event.target.value))))}/><span className="unit">%</span></div></div>
+                <div className="field"><label className="field-label" htmlFor="explore-seconds">Explore seconds</label><div className="input-wrap"><NumberInput id="explore-seconds" min={0} value={config.exploreSeconds} onValueChange={value => update('exploreSeconds', value)}/><span className="unit">sec</span></div></div>
+                <div className="field"><label className="field-label" htmlFor="scroll-chance">Scroll chance</label><div className="input-wrap"><NumberInput id="scroll-chance" min={0} max={100} value={config.scrollChance} onValueChange={value => update('scrollChance', value)}/><span className="unit">%</span></div></div>
+                <div className="field"><label className="field-label" htmlFor="click-chance">Click chance</label><div className="input-wrap"><NumberInput id="click-chance" min={0} max={100} value={config.clickChance} onValueChange={value => update('clickChance', value)}/><span className="unit">%</span></div></div>
               </div>
             </div>
 
             <div className="panel-group">
               <div className="panel-group-title">Queue &amp; sessions</div>
               <div className="form-grid fields-two-even">
-                <div className="field"><label className="field-label" htmlFor="rate-limit">Per-domain rate limit <span className="optional">Optional</span></label><div className="input-wrap"><input id="rate-limit" type="number" min="0" value={config.rateLimitMs} onChange={event => update('rateLimitMs', Math.max(0, Number(event.target.value)))}/><span className="unit">ms</span></div><small className="field-help">Minimum gap between page loads to the same domain. 0 = no delay.</small></div>
-                <div className="field"><label className="field-label" htmlFor="max-queue-depth">Max queue depth</label><div className="input-wrap"><input id="max-queue-depth" type="number" min="1" value={config.maxQueueDepth} onChange={event => update('maxQueueDepth', Math.max(1, Number(event.target.value)))}/></div><small className="field-help">Backpressure limit before new jobs are rejected.</small></div>
+                <div className="field"><label className="field-label" htmlFor="rate-limit">Per-domain rate limit <span className="optional">Optional</span></label><div className="input-wrap"><NumberInput id="rate-limit" min={0} value={config.rateLimitMs} onValueChange={value => update('rateLimitMs', value)}/><span className="unit">ms</span></div><small className="field-help">Minimum gap between page loads to the same domain. 0 = no delay.</small></div>
+                <div className="field"><label className="field-label" htmlFor="max-queue-depth">Max queue depth</label><div className="input-wrap"><NumberInput id="max-queue-depth" min={1} value={config.maxQueueDepth} onValueChange={value => update('maxQueueDepth', value)}/></div><small className="field-help">Backpressure limit before new jobs are rejected.</small></div>
               </div>
               <div className="option-stack">
                 <SwitchRow checked={config.sessionReuse} onChange={checked => update('sessionReuse', checked)} label="Reuse worker sessions across runs" description="Reduces memory churn; each session is wiped before every job."/>
@@ -162,7 +162,7 @@ export function Workspace({
               <div className="form-grid fields-proxy">
                 <div className="field"><label className="field-label" htmlFor="proxy-protocol">Protocol</label><select id="proxy-protocol" className="select-input" value={config.proxy.protocol} onChange={event => updateProxy('protocol', event.target.value as RunConfig['proxy']['protocol'])}><option value="http">HTTP</option><option value="https">HTTPS</option><option value="socks5">SOCKS5</option></select></div>
                 <div className="field"><label className="field-label" htmlFor="proxy-host">Proxy host</label><input id="proxy-host" className="plain-input" value={config.proxy.host} onChange={event => updateProxy('host', event.target.value)} placeholder="proxy.example.net"/></div>
-                <div className="field"><label className="field-label" htmlFor="proxy-port">Port</label><input id="proxy-port" className="plain-input" type="number" value={config.proxy.port} onChange={event => updateProxy('port', Number(event.target.value))}/></div>
+                <div className="field"><label className="field-label" htmlFor="proxy-port">Port</label><NumberInput id="proxy-port" className="plain-input" min={1} max={65535} value={config.proxy.port} onValueChange={value => updateProxy('port', value)}/></div>
               </div>
               <div className="form-grid two">
                 <div className="field"><label className="field-label" htmlFor="proxy-user">Username <span className="optional">Optional</span></label><input id="proxy-user" className="plain-input" value={config.proxy.username} onChange={event => updateProxy('username', event.target.value)}/></div>
