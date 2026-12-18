@@ -517,8 +517,8 @@ async function run(config: RunConfig) {
         // 2. Log security status for audit
         log('success', 'VPN exit node validated: IP=' + testResult.ip + ', latency=' + (testResult.latencyMs ?? 0) + 'ms')
         // 3. Store security metadata for UI display
-        vpnNode.latencyMs = testResult.latencyMs
-        vpnNode.ip = testResult.ip
+        vpnNode.latencyMs = testResult.latencyMs ?? undefined
+        vpnNode.ip = testResult.ip ?? undefined
         vpnNode.lastChecked = Date.now()
       }
     } catch (err) {
@@ -1147,16 +1147,14 @@ function createWindow() {
       // Sync the store
       syncStoreFromBridge(tester2)
       // Update local state
-      vpnNodeId = newNodeId
-      vpnNode = exitNodeStore.find(n => n.id === newNodeId) ?? null
-      if (vpnNode) {
-        // Rebuild proxy pool with new node
-        const newVpnProxy: ProxyConfig = { enabled: true, protocol: vpnNode.protocol, host: vpnNode.host, port: vpnNode.port, username: vpnNode.username ?? '', password: vpnNode.password ?? '' }
+      currentExitNodeId = newNodeId
+      const switchedNode = exitNodeStore.find(n => n.id === newNodeId) ?? null
+      if (switchedNode) {
         // Need to signal the run to update - this is a simplified approach
         // In a full implementation, would use IPC to renderer or run state manager
-        log('info', 'VPN exit node switched during run to: ' + vpnNode.name)
+        log('info', 'VPN exit node switched during run to: ' + switchedNode.name)
       }
-      return { success: true, newNode: vpnNode ? sanitizeExitNode(vpnNode) : null }
+      return { success: true, newNode: switchedNode ? sanitizeExitNode(switchedNode) : null }
     } catch (err) {
       return { success: false, error: err instanceof Error ? err.message : 'Unknown error' }
     }
