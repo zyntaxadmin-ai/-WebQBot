@@ -1,3 +1,4 @@
+import { useEffect, useState } from 'react'
 import { Check } from 'lucide-react'
 import type { ReactNode } from 'react'
 import type { AnalyticsSnapshot, ExitNode } from '../../shared/types'
@@ -79,6 +80,37 @@ export function SwitchRow({ checked, onChange, label, description, disabled = fa
       <i aria-hidden="true"/>
     </span>
   </label>
+}
+
+// Number field that can be emptied while typing. A plain controlled <input type="number"> bound to a clamped value
+// snaps back to the minimum the moment it is cleared (so typing "5" over "1" gives "15"). This keeps the typed text
+// locally, commits every valid number (clamped) as it is typed, and restores the last valid value on blur.
+export function NumberInput({ id, value, onValueChange, min, max, className, placeholder }: {
+  id?: string; value: number; onValueChange: (value: number) => void; min?: number; max?: number; className?: string; placeholder?: string
+}) {
+  const [text, setText] = useState(String(value))
+  const [editing, setEditing] = useState(false)
+  useEffect(() => { if (!editing) setText(String(value)) }, [value, editing])
+  const clamp = (next: number) => Math.min(max ?? Number.MAX_SAFE_INTEGER, Math.max(min ?? Number.MIN_SAFE_INTEGER, Math.round(next)))
+  return <input
+    id={id}
+    className={className}
+    type="number"
+    inputMode="numeric"
+    min={min}
+    max={max}
+    value={text}
+    placeholder={placeholder}
+    onFocus={() => setEditing(true)}
+    onChange={event => {
+      const raw = event.target.value
+      setText(raw)
+      if (raw.trim() === '') return
+      const next = Number(raw)
+      if (Number.isFinite(next)) onValueChange(clamp(next))
+    }}
+    onBlur={() => { setEditing(false); setText(String(value)) }}
+  />
 }
 
 export function CheckOption({ checked, onChange, label, description }: {

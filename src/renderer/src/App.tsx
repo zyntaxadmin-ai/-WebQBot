@@ -495,6 +495,15 @@ function App() {
     void window.desktop.invoke('internal:bridge-set-upstream', selected ? selected.proxy : null).then(() => checkEngineStatus()).catch(() => undefined)
   }, [settingsLoaded, config.selectedProxyProfileId, config.proxyProfiles, checkEngineStatus])
 
+  // The main process starts every launch with no exit node selected, while the saved setting still names one. Re-apply
+  // it once settings are loaded so the VPN bridge and the Run route card agree after a restart.
+  useEffect(() => {
+    if (!settingsLoaded || !config.vpnExitNodeId) return
+    void window.desktop.invoke('vpn:select-exit-node', config.vpnExitNodeId).then(() => checkEngineStatus()).catch(() => undefined)
+    // Only on first load; later selections go through selectExitNode.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [settingsLoaded])
+
   useEffect(() => {
     void checkEngineStatus()
     const interval = setInterval(() => {

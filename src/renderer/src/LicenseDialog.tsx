@@ -25,13 +25,21 @@ SOFTWARE.`
 
 export function LicenseDialog({ onClose }: { onClose: () => void }) {
   const closeRef = useRef<HTMLButtonElement>(null)
+  // The parent re-renders often (bridge polling), so keep the latest onClose in a ref and register the listener and
+  // initial focus only once. Otherwise every render re-ran the effect and pulled focus back to the close button.
+  const onCloseRef = useRef(onClose)
+  useEffect(() => { onCloseRef.current = onClose })
 
   useEffect(() => {
-    const onKeyDown = (event: KeyboardEvent) => { if (event.key === 'Escape') onClose() }
+    const previouslyFocused = document.activeElement instanceof HTMLElement ? document.activeElement : null
+    const onKeyDown = (event: KeyboardEvent) => { if (event.key === 'Escape') onCloseRef.current() }
     window.addEventListener('keydown', onKeyDown)
     closeRef.current?.focus()
-    return () => window.removeEventListener('keydown', onKeyDown)
-  }, [onClose])
+    return () => {
+      window.removeEventListener('keydown', onKeyDown)
+      previouslyFocused?.focus()
+    }
+  }, [])
 
   return <div className="modal-backdrop" onMouseDown={event => { if (event.target === event.currentTarget) onClose() }}>
     <section className="modal-card" role="dialog" aria-modal="true" aria-labelledby="license-title">

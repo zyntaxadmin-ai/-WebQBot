@@ -504,9 +504,9 @@ async function run(config: RunConfig) {
       const tester = bridge ?? makeTestBridge()
       const testResult = await tester.testExitNode(vpnNodeId ?? '')
       if (!testResult.ok) {
-        log('warning', 'Selected VPN exit node failed connectivity test. Using direct connection or prompting user.')
-        vpnNode = null
-        vpnNodeId = null
+        // Fail closed: never fall back to this computer's own IP when the user picked an exit node.
+        state('error', `The selected VPN exit node "${vpnNode.name}" failed its connectivity test${testResult.message ? ` (${testResult.message})` : ''}. The run was stopped instead of using this computer's IP. Pick another exit node or turn VPN routing off.`)
+        return
       } else {
         // Additional security checks
         // 1. Verify IP is not the user's local IP (basic check)
@@ -522,9 +522,8 @@ async function run(config: RunConfig) {
         vpnNode.lastChecked = Date.now()
       }
     } catch (err) {
-      log('warning', 'VPN exit node validation error: ' + (err instanceof Error ? err.message : 'Unknown error'))
-      vpnNode = null
-      vpnNodeId = null
+      state('error', `The selected VPN exit node could not be validated (${err instanceof Error ? err.message : 'Unknown error'}). The run was stopped instead of using this computer's IP.`)
+      return
     }
   }
   const vpnProxy: ProxyConfig | null = vpnNode ? { enabled: true, protocol: vpnNode.protocol, host: vpnNode.host, port: vpnNode.port, username: vpnNode.username ?? '', password: vpnNode.password ?? '' } : null
@@ -970,7 +969,9 @@ function createWindow() {
   ipcMain.handle('vpn:select-exit-node', async (event, id) => {
     assertAppSender(event.sender)
     const nextId = id ? String(id) : null
-    if (nextId && !exitNodeStore.some(n => n.id === nextId)) return { success: false, error: 'Exit node not found.' }
+    const target = nextId ? exitNodeStore.find(n => n.id === nextId) : null
+    if (nextId && !target) return { success: false, error: 'Exit node not found.' }
+    if (target && (target.protocol === 'wireguard' || !target.host || !target.port)) return { success: false, error: 'This exit node cannot be used by the bridge (WireGuard is not supported yet, or the endpoint is incomplete).' }
     currentExitNodeId = nextId
     if (bridge) {
       bridge.setCurrentExitNode(nextId)
@@ -996,67 +997,6 @@ function createWindow() {
     if (bridge) syncStoreFromBridge(bridge)
     else syncStoreFromBridge(tester)
     return { ok: true, results }
-  })
-
-  ipcMain.handle('vpn:add-exit-node', async (event, node: ExitNode) => {
-    assertAppSender(event.sender)
-    try {
-      const tester = bridge ?? makeTestBridge()
-      tester.addExitNode(node)
-      // Sync the store
-      syncStoreFromBridge(tester)
-      return { success: true }
-    } catch (err) {
-      return { success: false, error: err instanceof Error ? err.message : 'Unknown error' }
-    }
-  })
-
-  ipcMain.handle('vpn:remove-exit-node', async (event, id: string) => {
-    assertAppSender(event.sender)
-    try {
-      const tester = bridge ?? makeTestBridge()
-      tester.removeExitNode(id)
-      // Sync the store
-      syncStoreFromBridge(tester)
-      return { success: true }
-    } catch (err) {
-      return { success: false, error: err instanceof Error ? err.message : 'Unknown error' }
-    }
-  })
-
-  ipcMain.handle('vpn:select-exit-node', async (event, id: string | null) => {
-    assertAppSender(event.sender)
-    try {
-      const tester = bridge ?? makeTestBridge()
-      tester.setCurrentExitNode(id)
-      // Sync the store
-      syncStoreFromBridge(tester)
-      return { success: true }
-    } catch (err) {
-      return { success: false, error: err instanceof Error ? err.message : 'Unknown error' }
-    }
-  })
-
-  ipcMain.handle('vpn:test-exit-node', async (event, id: string) => {
-    assertAppSender(event.sender)
-    try {
-      const tester = bridge ?? makeTestBridge()
-      const result = await tester.testExitNode(id)
-      return { ok: result.ok, latencyMs: result.latencyMs, ip: result.ip, message: result.message }
-    } catch (err) {
-      return { ok: false, latencyMs: null, ip: null, message: err instanceof Error ? err.message : 'Unknown error' }
-    }
-  })
-
-  ipcMain.handle('vpn:list-exit-nodes', async (event) => {
-    assertAppSender(event.sender)
-    try {
-      const tester = bridge ?? makeTestBridge()
-      const nodes = tester.getExitNodes()
-      return { ok: true, nodes: nodes.map(sanitizeExitNode) }
-    } catch (err) {
-      return { ok: false, error: err instanceof Error ? err.message : 'Unknown error' }
-    }
   })
 
   ipcMain.handle('vpn:verify-security', async (event) => {
@@ -1174,8 +1114,6 @@ const DEFAULT_EXIT_NODES: ExitNode[] = [
   { id: 'exit-vb-2', name: 'VPNBook - UK', country: 'United Kingdom', city: 'London', host: '78.159.106.130', port: 80, protocol: 'http', source: 'vpnbook', isHealthy: true, signalBars: 3 },
   // Cloudflare WARP (WireGuard)
   { id: 'warp-1', name: 'WARP - Cloudflare', country: 'United States', city: 'Global', host: '1.1.1.1', port: 2408, protocol: 'wireguard', source: 'warp', isHealthy: true, signalBars: 5 },
-  // Manual/user configs placeholder
-  { id: 'manual-1', name: 'Manual Config', country: 'Custom', city: 'Custom', host: '', port: 0, protocol: 'http', source: 'manual', isHealthy: false, signalBars: 0 },
 ]
 
 // Module-level exit node store so exit nodes can be managed while the bridge is
